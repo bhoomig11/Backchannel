@@ -1,49 +1,42 @@
+#include <cassert>
+#include <sys/socket.h>
+#include <utility>
+
 #include "socket.h"
 
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <netdb.h>
-#include <cerrno>
+int Socket::Handle() const { return sockfd_.get(); }
 
-bool Socket::connect_to(const std::string& host, int port, int timeout_ms) {
-    addrinfo hints{}, *res = nullptr;
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if (::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0)
-        return false;
-
-    fd = FileDescriptor(::socket(res->ai_family, res->ai_socktype, 0));
-    bool ok = fd.valid() && set_timeouts(timeout_ms) &&
-              ::connect(fd.get(), res->ai_addr, res->ai_addrlen) == 0;
-    ::freeaddrinfo(res);
-    if (!ok) close();
-    return ok;
+void Socket::Init(FileDescriptor sockfd) {
+    assert(!sockfd_.valid() && sockfd.valid());
+    sockfd_ = std::move(sockfd);
 }
 
-bool Socket::send_all(const char* buf, size_t len) {
-    while (len > 0) {
-        ssize_t n = ::send(fd.get(), buf, len, MSG_NOSIGNAL);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { close(); return false; }
-        buf += n; len -= n;
+bool Socket::valid() const { return sockfd_.valid(); }
+
+int send_all(const Socket &socket, const char *buffer, size_t len) {
+    int bytes_sent = 0;
+    while (bytes_sent < static_cast<int>(len)) {
+        int bytes =
+            send(socket.Handle(), buffer + bytes_sent, len - bytes_sent, 0);
+        if (bytes == -1) {
+            return -1;
+        }
+        bytes_sent += bytes;
     }
-    return true;
+    return bytes_sent;
 }
 
-bool Socket::recv_all(char* buf, size_t len) {
-    while (len > 0) {
-        ssize_t n = ::recv(fd.get(), buf, len, 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { close(); return false; }   // 0 = peer closed, <0 = timeout/error
-        buf += n; len -= n;
+int recv_all(const Socket &socket, char *buffer, size_t len) {
+    int bytes_rcvd = 0;
+    while (bytes_rcvd < static_cast<int>(len)) {
+        int bytes =
+            recv(socket.Handle(), buffer + bytes_rcvd, len - bytes_rcvd, 0);
+        if (bytes == -1) {
+            return -1;
+        } else if (bytes == 0) {
+            break;
+        }
+        bytes_rcvd += bytes;
     }
-    return true;
-}
-
-void Socket::close() { fd = FileDescriptor(); }
-
-bool Socket::set_timeouts(int ms) {
-    timeval tv{ms / 1000, (ms % 1000) * 1000};
-    return ::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0 &&
-           ::setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
+    return bytes_rcvd;
 }

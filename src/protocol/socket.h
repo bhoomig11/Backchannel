@@ -2,21 +2,21 @@
 #define SOCKET_H
 
 #include <cstddef>
-#include <string>
-
 #include "descriptor.h"
 
 class Socket {
-public:
-    bool connect_to(const std::string& host, int port, int timeout_ms);
-    bool send_all(const char* buf, size_t len);
-    bool recv_all(char* buf, size_t len);
-    void close();
+  public:
+    Socket() = default;
 
-private:
-    FileDescriptor fd;
+    int Handle() const;
+    void Init(FileDescriptor sockfd);
+    bool valid() const;
 
-    bool set_timeouts(int ms);
+  private:
+    FileDescriptor sockfd_;
 };
 
-#endif // SOCKET_H
+int send_all(const Socket &socket, const char *buffer, size_t len);
+int recv_all(const Socket &socket, char *buffer, size_t len);
+
+#endif
