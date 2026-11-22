@@ -1,8 +1,15 @@
 #include <cassert>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <utility>
 
 #include "socket.h"
+
+bool set_timeouts(const FileDescriptor &fd, int ms) {
+    timeval tv{ms / 1000, (ms % 1000) * 1000};
+    return setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0 &&
+           setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
+}
 
 int Socket::Handle() const { return sockfd_.get(); }
 
