@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cerrno>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <utility>
@@ -21,29 +22,39 @@ void Socket::Init(FileDescriptor sockfd) {
 bool Socket::valid() const { return sockfd_.valid(); }
 
 int send_all(const Socket &socket, const char *buffer, size_t len) {
-    int bytes_sent = 0;
-    while (bytes_sent < static_cast<int>(len)) {
-        int bytes =
-            send(socket.Handle(), buffer + bytes_sent, len - bytes_sent, 0);
-        if (bytes == -1) {
+    size_t bytes_sent = 0;
+    while (bytes_sent < len) {
+        // MSG_NOSIGNAL: if the peer is gone, return -1 (EPIPE) instead of
+        // raising SIGPIPE, which would kill the process.
+        ssize_t bytes = send(socket.Handle(), buffer + bytes_sent,
+                             len - bytes_sent, MSG_NOSIGNAL);
+        if (bytes < 0 && errno == EINTR) {
+            continue;
+        }
+        if (bytes <= 0) {
             return -1;
         }
-        bytes_sent += bytes;
+        bytes_sent += static_cast<size_t>(bytes);
     }
-    return bytes_sent;
+    return static_cast<int>(bytes_sent);
 }
 
 int recv_all(const Socket &socket, char *buffer, size_t len) {
-    int bytes_rcvd = 0;
-    while (bytes_rcvd < static_cast<int>(len)) {
-        int bytes =
+    size_t bytes_rcvd = 0;
+    while (bytes_rcvd < len) {
+        ssize_t bytes =
             recv(socket.Handle(), buffer + bytes_rcvd, len - bytes_rcvd, 0);
-        if (bytes == -1) {
-            return -1;
-        } else if (bytes == 0) {
-            break;
+        if (bytes < 0 && errno == EINTR) {
+            continue;
         }
-        bytes_rcvd += bytes;
+        if (bytes < 0) {
+            return -1;
+        }
+        if (bytes == 0) {
+            // Peer closed. Clean only if nothing of this message arrived.
+            return bytes_rcvd == 0 ? 0 : -1;
+        }
+        bytes_rcvd += static_cast<size_t>(bytes);
     }
-    return bytes_rcvd;
+    return static_cast<int>(bytes_rcvd);
 }
