@@ -6,10 +6,15 @@
 #include <optional>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace backchannel::store {
 
+// Largest frame either side sends or accepts, length prefix excluded.
+// A frame whose length prefix exceeds this is corrupt: close the connection.
+inline constexpr std::uint32_t MAX_FRAME = 4u * 1024 * 1024;  // 4 MiB
+
+// An Append value: one encoded message record, at most 256 bytes.
+// Empty for Get.
 class Value {
   public:
     static std::optional<Value> from(std::string message) {
@@ -35,11 +40,11 @@ struct Request {
         get = 1,
     };
 
-    std::uint16_t client_id;
-    std::uint16_t seq_no;
+    std::uint64_t client_id;  // random, fixed for the client's life
+    std::uint64_t seq_no;     // starts at 1; the same on every retry
     Operation op;
-    std::uint16_t channel_id;
-    Value value;
+    std::string key;          // opaque, e.g. "channel/42/msgs"
+    Value value;              // empty for Get; the server ignores it
 };
 
 struct Response {
@@ -49,14 +54,16 @@ struct Response {
         too_large = 2,
         not_leader = 3,
         wrong_group = 4,
+        history_too_large = 5,  // reply would exceed MAX_FRAME
     };
 
-    std::uint16_t client_id;
-    std::uint16_t seq_no;
+    std::uint64_t client_id;  // copied from the request
+    std::uint64_t seq_no;     // copied from the request
     Status status;
-    std::uint16_t server_id;
-    std::optional<std::uint16_t> hint;
-    std::vector<std::string> message_history;
+    std::uint32_t server_id;  // the server that replied
+    std::uint32_t group_id;   // that server's group
+    std::optional<std::uint32_t> hint;  // a leader's server id; only set on not_leader
+    std::string value;        // opaque history; only meaningful for ok on Get, else empty
 };
 
 } // namespace backchannel::store
