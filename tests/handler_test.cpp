@@ -1,0 +1,76 @@
+#include "protocol/shard.h"
+#include "server/handler.h"
+#include <cassert>
+#include <cstdio>
+using namespace backchannel;
+using namespace backchannel::server;
+using store::Request;
+using store::Response;
+using Status = Response::Status;
+
+static Config two_groups() {
+    std::vector<std::string> args;
+    for (int i = 0; i < 6; ++i) {
+        args.push_back("--server");
+        args.push_back(std::to_string(i) + ":" + std::to_string(i / 3) + ":localhost:" +
+                       std::to_string(7000 + i));
+    }
+    ConfigResult r = parse_config(args);
+    assert(r.error.empty());
+    return r.config;
+}
+
+// A key that hashes to the given group.
+static std::string key_in(std::uint32_t group) {
+    for (int c = 0;; ++c) {
+        std::string key = "channel/" + std::to_string(c) + "/msgs";
+        if (group_for_key(key, 2) == group) return key;
+    }
+}
+
+int main() {
+    Config config = two_groups();
+    std::string k0 = key_in(0), k1 = key_in(1);
+
+    // RESPONSE_OVERHEAD matches the real marshalled size.
+    Response empty{1, 1, Status::ok, 0, 0, std::nullopt, ""};
+    assert(store::marshal_response(empty).size() == store::RESPONSE_OVERHEAD);
+
+    Store store0;
+    Handler leader(config, 0, store0);   // groups[0][0]
+    Store store1;
+    Handler follower(config, 1, store1);
+
+    Response r = leader.handle({7, 1, Request::Operation::get, k0, ""});
+    assert(r.status == Status::not_found && r.client_id == 7 && r.seq_no == 1);
+    assert(r.server_id == 0 && r.group_id == 0 && !r.hint);
+
+    r = leader.handle({7, 2, Request::Operation::append, k0, "ab"});
+    assert(r.status == Status::ok && r.value.empty());
+    leader.handle({7, 3, Request::Operation::append, k0, "cd"});
+    r = leader.handle({7, 4, Request::Operation::get, k0, ""});
+    assert(r.status == Status::ok && r.value == "abcd");
+
+    r = leader.handle({7, 5, Request::Operation::get, k1, ""});
+    assert(r.status == Status::wrong_group && r.group_id == 0);
+
+    r = leader.handle({7, 6, Request::Operation::append, k0, std::string(257, 'x')});
+    assert(r.status == Status::too_large);
+    r = leader.handle({7, 7, Request::Operation::append, k0, std::string(256, 'x')});
+    assert(r.status == Status::ok);
+
+    r = follower.handle({7, 8, Request::Operation::append, k0, "zz"});
+    assert(r.status == Status::not_leader && r.hint && *r.hint == 0 && r.server_id == 1);
+    assert(!store1.get(k0));  // follower stored nothing
+
+    Store big;
+    Handler big_leader(config, 0, big);
+    std::string chunk(256, 'y');
+    for (std::uint32_t n = 0; n * 256 <= store::MAX_FRAME; ++n) {
+        big_leader.handle({7, 100 + n, Request::Operation::append, k0, chunk});
+    }
+    r = big_leader.handle({7, 99, Request::Operation::get, k0, ""});
+    assert(r.status == Status::history_too_large && r.value.empty());
+
+    std::puts("all handler tests passed");
+}
