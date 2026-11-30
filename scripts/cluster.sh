@@ -50,7 +50,7 @@ run_on() {
     if is_local "$1"; then
         bash -c "$2"
     else
-        ssh -o BatchMode=yes -o ConnectTimeout=5 "$1" "$2"
+        ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new "$1" "$2"
     fi
 }
 
