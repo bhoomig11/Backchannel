@@ -10,15 +10,20 @@ SERVER_SRC   := $(filter-out src/server/main.cpp,$(wildcard src/server/*.cpp))
 LIB_OBJ      := $(patsubst src/%.cpp,$(BUILD)/%.o,$(PROTOCOL_SRC) $(CLIENT_SRC) $(SERVER_SRC))
 
 SERVER_BIN := $(BUILD)/bin/server
+CHAT_BIN   := $(BUILD)/bin/chat
 
 TESTS := record_test shard_test config_test client_test handler_test server_test
 TEST_BIN := $(addprefix $(BUILD)/tests/,$(TESTS))
 
 .PHONY: all test clean
 
-all: $(SERVER_BIN)
+all: $(SERVER_BIN) $(CHAT_BIN)
 
 $(SERVER_BIN): src/server/main.cpp $(LIB_OBJ)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $< $(LIB_OBJ) $(LDFLAGS) -o $@
+
+$(CHAT_BIN): src/tools/chat.cpp $(LIB_OBJ)
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $< $(LIB_OBJ) $(LDFLAGS) -o $@
 
@@ -36,4 +41,4 @@ $(BUILD)/%.o: src/%.cpp
 clean:
 	rm -rf $(BUILD)
 
--include $(LIB_OBJ:.o=.d) $(SERVER_BIN).d
+-include $(LIB_OBJ:.o=.d) $(SERVER_BIN).d $(CHAT_BIN).d
