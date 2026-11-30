@@ -6,9 +6,10 @@ BUILD := build
 
 PROTOCOL_SRC := $(wildcard src/protocol/*.cpp)
 CLIENT_SRC   := $(wildcard src/client/*.cpp)
-LIB_OBJ      := $(patsubst src/%.cpp,$(BUILD)/%.o,$(PROTOCOL_SRC) $(CLIENT_SRC))
+SERVER_SRC   := $(filter-out src/server/main.cpp,$(wildcard src/server/*.cpp))
+LIB_OBJ      := $(patsubst src/%.cpp,$(BUILD)/%.o,$(PROTOCOL_SRC) $(CLIENT_SRC) $(SERVER_SRC))
 
-TESTS := record_test shard_test config_test client_test
+TESTS := record_test shard_test config_test client_test handler_test server_test
 TEST_BIN := $(addprefix $(BUILD)/tests/,$(TESTS))
 
 .PHONY: all test clean
