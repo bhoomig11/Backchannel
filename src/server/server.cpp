@@ -16,6 +16,7 @@ int Server::run() {
     const ServerInfo &self = config_.servers[me_];
     std::optional<Listener> listener = Listener::listen_on(self.port, 128);
     if (!listener) {
+        std::fprintf(stderr, "server %u: cannot listen on port %u\n", me_, self.port);
         return 1;
     }
     std::fprintf(stderr, "server %u (group %u) listening on port %u\n", me_, self.group,
