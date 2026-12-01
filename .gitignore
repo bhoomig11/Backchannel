@@ -1,2 +1,4 @@
 # Typst build output
 *.pdf
+docs/
+build/

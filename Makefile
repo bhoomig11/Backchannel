@@ -1,0 +1,32 @@
+CXX      ?= g++
+CXXFLAGS := -std=c++17 -Wall -Wextra -Wpedantic -O2 -pthread -Isrc -MMD -MP
+LDFLAGS  := -pthread
+
+BUILD := build
+
+PROTOCOL_SRC := $(wildcard src/protocol/*.cpp)
+CLIENT_SRC   := $(wildcard src/client/*.cpp)
+LIB_OBJ      := $(patsubst src/%.cpp,$(BUILD)/%.o,$(PROTOCOL_SRC) $(CLIENT_SRC))
+
+TESTS := record_test shard_test config_test client_test
+TEST_BIN := $(addprefix $(BUILD)/tests/,$(TESTS))
+
+.PHONY: all test clean
+
+all: $(LIB_OBJ)
+
+test: $(TEST_BIN)
+	@for t in $(TEST_BIN); do echo "== $$t"; $$t 2>/dev/null || exit 1; done
+
+$(BUILD)/tests/%: tests/%.cpp $(LIB_OBJ)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $< $(LIB_OBJ) $(LDFLAGS) -o $@
+
+$(BUILD)/%.o: src/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(LIB_OBJ:.o=.d)
