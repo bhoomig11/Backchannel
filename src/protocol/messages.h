@@ -81,6 +81,10 @@ std::optional<Request> unmarshal_request(const std::string &payload);
 std::string marshal_response(const Response &response);
 std::optional<Response> unmarshal_response(const std::string &payload);
 
+// Bytes of a marshalled Response besides its value; a value over
+// MAX_FRAME - RESPONSE_OVERHEAD cannot be sent.
+inline constexpr std::uint32_t RESPONSE_OVERHEAD = 36;
+
 // nullopt for an empty payload or an unknown type.
 std::optional<MessageType> message_type(const std::string &payload);
 

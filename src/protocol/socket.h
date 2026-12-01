@@ -19,6 +19,8 @@ class Socket {
 // Sets the same send and receive timeout on a socket fd. Takes a
 // FileDescriptor so it can run before connect(), on Linux bounding it too.
 bool set_timeouts(const FileDescriptor &fd, int ms);
+// Same, for an accepted or connected Socket.
+bool set_timeouts(const Socket &socket, int ms);
 
 // Sends all len bytes. Returns len, or -1 on error or timeout
 // (errno is EAGAIN/EWOULDBLOCK on timeout). Never raises SIGPIPE.

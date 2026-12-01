@@ -6,11 +6,15 @@
 
 #include "socket.h"
 
-bool set_timeouts(const FileDescriptor &fd, int ms) {
+static bool set_fd_timeouts(int fd, int ms) {
     timeval tv{ms / 1000, (ms % 1000) * 1000};
-    return setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0 &&
-           setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
+    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0 &&
+           setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
 }
+
+bool set_timeouts(const FileDescriptor &fd, int ms) { return set_fd_timeouts(fd.get(), ms); }
+
+bool set_timeouts(const Socket &socket, int ms) { return set_fd_timeouts(socket.Handle(), ms); }
 
 int Socket::Handle() const { return sockfd_.get(); }
 

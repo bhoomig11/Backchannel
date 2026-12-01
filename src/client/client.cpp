@@ -114,11 +114,19 @@ std::optional<Response> Client::send_with_retries(const Request &request,
                                                   std::uint32_t group) {
     const Clock::time_point deadline = Clock::now() + kRetryCap;
     std::uint32_t target = first_target(group);
+    std::vector<bool> failed(config_.servers.size(), false);  // since the last wait
 
     while (Clock::now() < deadline) {
+        // Going back to a server that just failed (a stale hint, or a full round of
+        // dead servers) would spin; wait for an election first.
+        if (failed[target]) {
+            std::this_thread::sleep_for(kElectionTimeoutMax);
+            std::fill(failed.begin(), failed.end(), false);
+        }
         std::optional<Response> reply = try_once(target, request);
 
         if (!reply) {
+            failed[target] = true;
             if (leader_cache_[group] == target) {
                 leader_cache_[group].reset();
             }

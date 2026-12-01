@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstdio>
+#include <ctime>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -130,6 +131,25 @@ int main() {
       for (auto s : seqs_seen) assert(s == seqs_seen.front());
       std::printf("8. all silent -> unknown after %.2fs, %zu attempts, all seq %llu: ok\n",
                   t, seqs_seen.size(), (unsigned long long)seqs_seen.front()); }
+
+    // Leader dead (connect refused), followers still hint it; after 1.5 s server 2 takes over.
+    { set(LEADER, HINT, HINT, 0);
+      std::thread([] { std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                       fakes[1].hint = 2; fakes[2].mode = LEADER; }).detach();
+      Client c(make_config(true)); T0;
+      assert(c.append("8", "a", "b").outcome == AppendResult::Outcome::ok);
+      int sent = fakes[1].received + fakes[2].received;
+      assert(sent < 20);
+      std::printf("9. hint to a dead leader -> wait, no spin: ok (%d requests in %.2fs)\n", sent, since(t0)); }
+
+    // Whole group dead: refused connects must not spin either.
+    { Config dead = make_config(true);
+      for (ServerInfo &s : dead.servers) s.port = 17199;
+      Client c(dead); T0; std::clock_t cpu0 = std::clock();
+      assert(c.append("9", "a", "b").outcome == AppendResult::Outcome::unknown);
+      double cpu = double(std::clock() - cpu0) / CLOCKS_PER_SEC;
+      assert(cpu < 0.5);
+      std::printf("10. whole group dead -> unknown after %.2fs, %.2fs CPU, no spin: ok\n", since(t0), cpu); }
     std::puts("all client tests passed");
     std::fflush(stdout); std::_Exit(0);
 }
