@@ -17,7 +17,7 @@ using store::Response;
 // Raft applies each committed entry to state_, which is the only writer of the store.
 Server::Server(Config config, std::uint32_t me, RaftLog log, ServerOptions options)
     : config_(std::move(config)), me_(me), state_(options.dedup),
-      raft_(config_, me_, std::move(log), mutex_, RaftOptions{options.batch},
+      raft_(config_, me_, std::move(log), mutex_, RaftOptions{options.batch, options.unsafe_reads},
             [this](const raft::Entry &entry) { state_.apply(entry); }),
       handler_(config_, me_, state_.store()) {}
 
@@ -60,9 +60,23 @@ std::optional<std::string> Server::dispatch(const std::string &frame) {
             return std::nullopt;
         }
         std::unique_lock<std::mutex> lock(mutex_);
-        Response reply = handler_.handle(*request, raft_.leadership());
-        if (request->op == Request::Operation::append && reply.status == Response::Status::ok &&
-            !state_.already_applied(request->client_id, request->seq_no)) {
+        if (std::optional<Response> rejected = handler_.check(*request, raft_.leadership())) {
+            return store::marshal_response(*rejected);
+        }
+        if (request->op == Request::Operation::get) {
+            Raft::Outcome outcome = raft_.read_barrier(lock);
+            if (outcome == Raft::Outcome::timed_out) {
+                return std::nullopt;
+            }
+            if (outcome == Raft::Outcome::not_leader) {
+                Response reply = handler_.reply(*request, Response::Status::not_leader);
+                reply.hint = raft_.leadership().hint;
+                return store::marshal_response(reply);
+            }
+            return store::marshal_response(handler_.read(*request));
+        }
+        Response reply = handler_.reply(*request, Response::Status::ok);
+        if (!state_.already_applied(request->client_id, request->seq_no)) {
             raft::Entry entry{0, raft::Entry::Kind::append, request->client_id, request->seq_no,
                               request->key, request->value};
             Raft::Outcome outcome = raft_.replicate(std::move(entry), lock);

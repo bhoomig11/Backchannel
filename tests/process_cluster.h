@@ -24,6 +24,7 @@ namespace test {
 using namespace backchannel;
 using Clock = std::chrono::steady_clock;
 
+// The pids of all running test servers, of every cluster, for the abort handler.
 inline std::vector<pid_t> &all_pids() {
     static std::vector<pid_t> pids;
     return pids;
@@ -59,13 +60,12 @@ class ProcessCluster {
         char root[] = "/tmp/process_cluster.XXXXXX";
         assert(::mkdtemp(root));
         root_ = root;
-        all_pids().assign(kServers, 0);
         std::signal(SIGABRT, kill_all_on_abort);
     }
 
     ~ProcessCluster() {
         for (int id = 0; id < kServers; ++id) {
-            if (all_pids()[id] > 0) kill(id);
+            if (pids_[id] > 0) kill(id);
         }
         std::string cleanup = "rm -rf '" + root_ + "'";
         assert(std::system(cleanup.c_str()) == 0);
@@ -90,13 +90,29 @@ class ProcessCluster {
             ::execv(argv[0], argv.data());
             std::_Exit(127);
         }
-        all_pids()[id] = pid;
+        pids_[id] = pid;
+        all_pids().push_back(pid);
     }
 
     void kill(int id) {
-        ::kill(all_pids()[id], SIGKILL);
-        ::waitpid(all_pids()[id], nullptr, 0);
-        all_pids()[id] = 0;
+        assert(pids_[id] > 0);  // kill(0) would signal the whole process group
+        ::kill(pids_[id], SIGKILL);
+        ::waitpid(pids_[id], nullptr, 0);
+        for (pid_t &pid : all_pids()) {
+            if (pid == pids_[id]) pid = 0;  // the system may reuse it
+        }
+        pids_[id] = 0;
+    }
+
+    // SIGSTOP: the process keeps its sockets, and the kernel still accepts and
+    // buffers connections, but it runs no code until resume().
+    void pause(int id) {
+        assert(pids_[id] > 0);
+        ::kill(pids_[id], SIGSTOP);
+    }
+    void resume(int id) {
+        assert(pids_[id] > 0);
+        ::kill(pids_[id], SIGCONT);
     }
 
     // Asks one server a Get, as a client would.
@@ -148,6 +164,7 @@ class ProcessCluster {
     }
 
   private:
+    pid_t pids_[kServers] = {0, 0, 0};
     std::vector<std::string> flags_;
     std::vector<std::string> args_;
     Config config_;

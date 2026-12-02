@@ -13,7 +13,8 @@ using namespace backchannel;
 static int usage_error(const std::string &error) {
     std::fprintf(stderr,
                  "error: %s\n"
-                 "usage: server --me ID --data-dir DIR [--batch] [--no-dedup] --server ID:GROUP:HOST:PORT "
+                 "usage: server --me ID --data-dir DIR [--batch] [--no-dedup] [--unsafe-reads]\n"
+                 "              --server ID:GROUP:HOST:PORT "
                  "[--server ...]\n",
                  error.c_str());
     return 2;
@@ -37,6 +38,8 @@ int main(int argc, char **argv) {
             options.batch = true;
         } else if (args[i] == "--no-dedup") {
             options.dedup = false;
+        } else if (args[i] == "--unsafe-reads") {
+            options.unsafe_reads = true;
         }
     }
     if (data_dir.empty()) {

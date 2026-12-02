@@ -2,6 +2,7 @@
 #define BACKCHANNEL_HANDLER_H
 
 #include <cstdint>
+#include <optional>
 
 #include "../protocol/config.h"
 #include "../protocol/messages.h"
@@ -10,13 +11,21 @@
 
 namespace backchannel::server {
 
-// Checks a client Request and answers a Get from the store. For an accepted
-// Append it returns ok, and the caller replicates it. Not thread-safe: the caller locks.
+// The client request rules. Not thread-safe: the caller locks.
 class Handler {
   public:
     Handler(const Config &config, std::uint32_t me, const Store &store);
 
-    store::Response handle(const store::Request &request, const Leadership &leadership);
+    // The rejection (wrong group, too large, not leader), or nullopt if accepted.
+    std::optional<store::Response> check(const store::Request &request,
+                                         const Leadership &leadership) const;
+    // Answers a Get from the store.
+    store::Response read(const store::Request &request) const;
+    // A reply to this request from this server, with no value.
+    store::Response reply(const store::Request &request, store::Response::Status status) const;
+
+    // check(), then read() for a Get or an ok for an Append, which the caller replicates.
+    store::Response handle(const store::Request &request, const Leadership &leadership) const;
 
   private:
     const Config &config_;

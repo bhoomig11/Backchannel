@@ -82,5 +82,22 @@ int main() {
     r = big_leader.handle({7, 99, Request::Operation::get, k0, ""}, leads);
     assert(r.status == Status::history_too_large && r.value.empty());
 
+    // check(), read() and reply() on their own.
+    assert(!leader.check({7, 20, Request::Operation::get, k0, ""}, leads));
+    assert(!leader.check({7, 21, Request::Operation::append, k0, "x"}, leads));
+    auto rejected = follower.check({7, 22, Request::Operation::get, k0, ""}, follows);
+    assert(rejected && rejected->status == Status::not_leader && rejected->hint == 0u);
+    rejected = leader.check({7, 23, Request::Operation::get, k1, ""}, leads);
+    assert(rejected && rejected->status == Status::wrong_group);
+    rejected = leader.check({7, 24, Request::Operation::append, k0, std::string(257, 'x')}, leads);
+    assert(rejected && rejected->status == Status::too_large);
+    r = leader.read({7, 25, Request::Operation::get, k0, ""});
+    assert(r.status == Status::ok && r.seq_no == 25 && r.value.substr(0, 4) == "abcd");
+    r = follower.read({7, 26, Request::Operation::get, k0, ""});
+    assert(r.status == Status::not_found && r.server_id == 1);  // read() skips the checks
+    r = leader.reply({9, 27, Request::Operation::append, k0, "x"}, Status::ok);
+    assert(r.client_id == 9 && r.seq_no == 27 && r.server_id == 0 && r.group_id == 0);
+    assert(!r.hint && r.value.empty());
+
     std::puts("all handler tests passed");
 }

@@ -13,37 +13,45 @@ using Status = Response::Status;
 Handler::Handler(const Config &config, std::uint32_t me, const Store &store)
     : config_(config), me_(me), group_(config.servers[me].group), store_(store) {}
 
-Response Handler::handle(const Request &request, const Leadership &leadership) {
-    Response reply{request.client_id, request.seq_no, Status::ok, me_, group_, std::nullopt, ""};
-
+std::optional<Response> Handler::check(const Request &request,
+                                       const Leadership &leadership) const {
     if (group_for_key(request.key, config_.groups.size()) != group_) {
-        reply.status = Status::wrong_group;
-        return reply;
+        return reply(request, Status::wrong_group);
     }
     if (request.op == Request::Operation::append &&
         request.value.size() > store::Value::capacity) {
-        reply.status = Status::too_large;
-        return reply;
+        return reply(request, Status::too_large);
     }
     if (!leadership.is_leader) {
-        reply.status = Status::not_leader;
-        reply.hint = leadership.hint;
-        return reply;
+        Response rejected = reply(request, Status::not_leader);
+        rejected.hint = leadership.hint;
+        return rejected;
     }
+    return std::nullopt;
+}
 
-    if (request.op == Request::Operation::append) {
-        return reply;  // ok means accepted: the caller replicates it
-    }
-
+Response Handler::read(const Request &request) const {
+    Response answer = reply(request, Status::ok);
     std::optional<std::string> history = store_.get(request.key);
     if (!history) {
-        reply.status = Status::not_found;
+        answer.status = Status::not_found;
     } else if (history->size() > store::MAX_FRAME - store::RESPONSE_OVERHEAD) {
-        reply.status = Status::history_too_large;
+        answer.status = Status::history_too_large;
     } else {
-        reply.value = std::move(*history);
+        answer.value = std::move(*history);
     }
-    return reply;
+    return answer;
+}
+
+Response Handler::reply(const Request &request, Status status) const {
+    return {request.client_id, request.seq_no, status, me_, group_, std::nullopt, ""};
+}
+
+Response Handler::handle(const Request &request, const Leadership &leadership) const {
+    if (std::optional<Response> rejected = check(request, leadership)) {
+        return *rejected;
+    }
+    return request.op == Request::Operation::get ? read(request) : reply(request, Status::ok);
 }
 
 } // namespace backchannel::server

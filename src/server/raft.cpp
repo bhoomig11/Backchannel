@@ -44,9 +44,10 @@ Raft::Raft(const Config &config, std::uint32_t me, RaftLog log, std::mutex &mute
     }
     reset_election_timer();
     last_noted_ = {term(), role_, leader_};
-    std::fprintf(stderr, "%.3f server %u: started, term %llu, log %llu entries, batch %s\n",
+    std::fprintf(stderr,
+                 "%.3f server %u: started, term %llu, log %llu entries, batch %s, reads %s\n",
                  wall_seconds(), me_, ull(term()), ull(log_.last_index()),
-                 options_.batch ? "on" : "off");
+                 options_.batch ? "on" : "off", options_.unsafe_reads ? "unsafe" : "safe");
 }
 
 void Raft::start() {
@@ -164,13 +165,54 @@ Raft::Outcome Raft::replicate(Entry entry, std::unique_lock<std::mutex> &lock) {
         return last_applied_ < index && term() == sent_term && role_ == Role::leader;
     };
     Clock::time_point deadline = Clock::now() + kCommitWait;
-    while (still_waiting() && applied_cv_.wait_until(lock, deadline) != std::cv_status::timeout) {
+    while (still_waiting() && clients_cv_.wait_until(lock, deadline) != std::cv_status::timeout) {
     }
     if (last_applied_ >= index) {
         // Another leader may have replaced the entry before it committed.
-        return log_.term_at(index) == sent_term ? Outcome::committed : Outcome::not_leader;
+        return log_.term_at(index) == sent_term ? Outcome::ok : Outcome::not_leader;
     }
     return still_waiting() ? Outcome::timed_out : Outcome::not_leader;
+}
+
+Raft::Outcome Raft::read_barrier(std::unique_lock<std::mutex> &lock) {
+    if (role_ != Role::leader) {
+        return Outcome::not_leader;
+    }
+    std::uint64_t read_term = term();
+    Clock::time_point deadline = Clock::now() + kCommitWait;
+    auto leading = [&] { return role_ == Role::leader && term() == read_term; };
+
+    // Until an entry of its own term commits, a new leader does not know which
+    // entries are committed. Its noop is that entry.
+    auto knows_commit = [&] { return !leading() || log_.term_at(commit_index_) == read_term; };
+    if (!clients_cv_.wait_until(lock, deadline, knows_commit)) {
+        return Outcome::timed_out;
+    }
+    if (!leading()) {
+        return Outcome::not_leader;
+    }
+
+    std::uint64_t read_index = commit_index_;
+
+    // A deposed leader cannot get a majority to answer in its term. Every
+    // AppendEntries sent from now on carries this round.
+    if (!options_.unsafe_reads) {
+        std::uint64_t round = ++round_;
+        peers_cv_.notify_all();
+        auto confirmed = [&] { return !leading() || acked(round) >= majority_; };
+        if (!clients_cv_.wait_until(lock, deadline, confirmed)) {
+            return Outcome::timed_out;
+        }
+        if (!leading()) {
+            return Outcome::not_leader;
+        }
+    }
+
+    auto applied = [&] { return !leading() || last_applied_ >= read_index; };
+    if (!clients_cv_.wait_until(lock, deadline, applied)) {
+        return Outcome::timed_out;
+    }
+    return leading() ? Outcome::ok : Outcome::not_leader;
 }
 
 std::uint64_t Raft::propose(Entry entry) {
@@ -224,7 +266,7 @@ void Raft::applier_loop() {
             ++last_applied_;
             apply_(log_.at(last_applied_));
         }
-        applied_cv_.notify_all();
+        clients_cv_.notify_all();
     }
 }
 
@@ -253,6 +295,7 @@ void Raft::peer_loop(Peer &peer) {
     while (true) {
         Clock::time_point now = Clock::now();
         std::uint64_t sent_term = term();
+        std::uint64_t sent_round = round_;
         bool is_vote = false;
         std::string request;
         if (role_ == Role::candidate && peer.vote_pending && now >= peer.retry_at) {
@@ -260,7 +303,8 @@ void Raft::peer_loop(Peer &peer) {
             request = raft::marshal_request_vote({term(), me_, last, log_.term_at(last)});
             is_vote = true;
         } else if (role_ == Role::leader && now >= peer.retry_at &&
-                   (peer.next_index <= log_.last_index() || now >= peer.next_heartbeat)) {
+                   (peer.next_index <= log_.last_index() || now >= peer.next_heartbeat ||
+                    peer.sent_round < round_)) {
             std::uint64_t prev = peer.next_index - 1;
             std::vector<Entry> entries;
             if (peer.next_index <= log_.last_index()) {
@@ -270,12 +314,12 @@ void Raft::peer_loop(Peer &peer) {
                 {term(), me_, prev, log_.term_at(prev), commit_index_, std::move(entries)}
             );
             peer.next_heartbeat = now + kHeartbeat;
+            peer.sent_round = round_;
         } else {
             Clock::time_point wake = now + std::chrono::seconds(1);
             if (role_ == Role::leader) {
-                wake = peer.next_index <= log_.last_index()
-                           ? peer.retry_at
-                           : std::max(peer.next_heartbeat, peer.retry_at);
+                bool urgent = peer.next_index <= log_.last_index() || peer.sent_round < round_;
+                wake = urgent ? peer.retry_at : std::max(peer.next_heartbeat, peer.retry_at);
             } else if (role_ == Role::candidate && peer.vote_pending) {
                 wake = peer.retry_at;
             }
@@ -300,7 +344,7 @@ void Raft::peer_loop(Peer &peer) {
         if (vote) {
             handle_vote_reply(peer, sent_term, *vote);
         } else if (append) {
-            handle_append_reply(peer, sent_term, *append);
+            handle_append_reply(peer, sent_term, sent_round, *append);
         } else {
             peer.retry_at = Clock::now() + kRetryDelay;
         }
@@ -341,13 +385,19 @@ void Raft::handle_vote_reply(Peer &peer, std::uint64_t sent_term, const VoteRepl
     }
 }
 
-void Raft::handle_append_reply(Peer &peer, std::uint64_t sent_term, const AppendReply &reply) {
+void Raft::handle_append_reply(Peer &peer, std::uint64_t sent_term, std::uint64_t sent_round,
+                               const AppendReply &reply) {
     if (reply.term > term()) {
         step_down(reply.term);
         return;
     }
     if (role_ != Role::leader || term() != sent_term) {
         return;
+    }
+    // Any reply in this term, even a failure, shows the peer still accepts this leader.
+    if (sent_round > peer.acked_round) {
+        peer.acked_round = sent_round;
+        clients_cv_.notify_all();
     }
     if (reply.success) {
         peer.match_index = std::max(peer.match_index, reply.match_index);
@@ -371,6 +421,16 @@ void Raft::handle_append_reply(Peer &peer, std::uint64_t sent_term, const Append
         next = peer.next_index - 1;
     }
     peer.next_index = std::max(next, peer.match_index + 1);
+}
+
+std::size_t Raft::acked(std::uint64_t round) const {
+    std::size_t count = 1;
+    for (const Peer &peer : peers_) {
+        if (peer.acked_round >= round) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 // Commits by counting replicas only for entries of the current term. Earlier
@@ -398,7 +458,7 @@ void Raft::step_down(std::uint64_t new_term) {
     votes_ = 0;
     pending_.clear();
     note_state();
-    applied_cv_.notify_all();  // waiting clients must now reply not_leader
+    clients_cv_.notify_all();  // waiting clients must now reply not_leader
 }
 
 void Raft::become_follower(std::uint32_t leader) {
