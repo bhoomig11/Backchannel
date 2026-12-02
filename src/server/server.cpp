@@ -60,9 +60,14 @@ std::optional<std::string> Server::dispatch(const std::string &frame) {
             return std::nullopt;
         }
         std::unique_lock<std::mutex> lock(mutex_);
-        Response reply = handler_.handle(*request, raft_.leadership());
-        if (request->op == Request::Operation::append && reply.status == Response::Status::ok &&
-            !state_.already_applied(request->client_id, request->seq_no)) {
+        if (std::optional<Response> rejected = handler_.check(*request, raft_.leadership())) {
+            return store::marshal_response(*rejected);
+        }
+        if (request->op == Request::Operation::get) {
+            return store::marshal_response(handler_.read(*request));
+        }
+        Response reply = handler_.reply(*request, Response::Status::ok);
+        if (!state_.already_applied(request->client_id, request->seq_no)) {
             raft::Entry entry{0, raft::Entry::Kind::append, request->client_id, request->seq_no,
                               request->key, request->value};
             Raft::Outcome outcome = raft_.replicate(std::move(entry), lock);
