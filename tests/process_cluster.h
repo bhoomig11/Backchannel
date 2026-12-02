@@ -152,6 +152,14 @@ class ProcessCluster {
         return -1;
     }
 
+    // The server's stderr: its role changes and fault changes.
+    std::string server_log(int id) const {
+        std::ifstream in(dir(id) + ".log");
+        std::stringstream ss;
+        ss << in.rdbuf();
+        return ss.str();
+    }
+
     std::string raft_log(int id) const {
         std::ifstream in(dir(id) + "/raft.log", std::ios::binary);
         std::stringstream ss;
