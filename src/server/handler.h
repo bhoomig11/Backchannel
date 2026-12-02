@@ -14,7 +14,7 @@ namespace backchannel::server {
 // Append it returns ok, and the caller replicates it. Not thread-safe: the caller locks.
 class Handler {
   public:
-    Handler(const Config &config, std::uint32_t me, Store &store);
+    Handler(const Config &config, std::uint32_t me, const Store &store);
 
     store::Response handle(const store::Request &request, const Leadership &leadership);
 
@@ -22,7 +22,7 @@ class Handler {
     const Config &config_;
     std::uint32_t me_;
     std::uint32_t group_;
-    Store &store_;
+    const Store &store_;
 };
 
 } // namespace backchannel::server

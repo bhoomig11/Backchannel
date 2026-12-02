@@ -10,7 +10,7 @@ using store::Request;
 using store::Response;
 using Status = Response::Status;
 
-Handler::Handler(const Config &config, std::uint32_t me, Store &store)
+Handler::Handler(const Config &config, std::uint32_t me, const Store &store)
     : config_(config), me_(me), group_(config.servers[me].group), store_(store) {}
 
 Response Handler::handle(const Request &request, const Leadership &leadership) {
