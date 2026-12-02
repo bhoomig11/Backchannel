@@ -21,7 +21,13 @@ Server::Server(Config config, std::uint32_t me, RaftLog log, ServerOptions optio
     : config_(std::move(config)), me_(me), state_(options.dedup),
       raft_(config_, me_, std::move(log), mutex_, RaftOptions{options.batch, options.unsafe_reads},
             faults_, [this](const raft::Entry &entry) { state_.apply(entry); }),
-      handler_(config_, me_, state_.store()) {}
+      handler_(config_, me_, state_.store()) {
+    if (options.reply_loss_ppm > 0) {
+        faults_.set({}, options.reply_loss_ppm);
+        std::fprintf(stderr, "%.3f server %u: faults: %s\n", wall_seconds(), me_,
+                     faults_.describe().c_str());
+    }
+}
 
 int Server::run() {
     const ServerInfo &self = config_.servers[me_];

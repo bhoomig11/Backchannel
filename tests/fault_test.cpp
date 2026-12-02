@@ -1,4 +1,5 @@
-// Partitions and reply loss on 3 real server processes, set with build/bin/fault.
+// Partitions and reply loss on 3 real server processes, set with build/bin/fault or,
+// for reply loss, with the server's --reply-loss flag.
 #include "client/client.h"
 #include "client/record.h"
 #include "process_cluster.h"
@@ -177,20 +178,56 @@ static void reply_loss(std::uint16_t port, bool dedup) {
     }
 }
 
+// True if the server accepted the request but sent no reply within 500 ms. A server
+// just launched may not listen yet, so the connect is retried for up to 2 s.
+static bool reply_dropped(const Config &config, int id) {
+    Connector connector(500);
+    std::optional<Socket> s;
+    for (int tries = 0; tries < 200 && !s; ++tries) {
+        s = connector.connect_to("127.0.0.1", config.servers[id].port);
+        if (!s) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(s && store::write_frame(*s, store::marshal_request(kGet)));
+    return !store::read_frame(*s);
+}
+
+// 6. --reply-loss: the loss holds from the start and after a restart, with no fault
+//    message, like a lossy network. A heal message still clears it.
+static void startup_loss() {
+    ProcessCluster cluster(17115, {"--reply-loss", "1"});
+    const Config &config = cluster.config();
+    std::string bad = "build/bin/server --me 0 --data-dir /tmp/unused" + cluster.server_args() +
+                      " --reply-loss 2 2>/dev/null";
+    int status = std::system(bad.c_str());
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 2);
+
+    for (int id = 0; id < 3; ++id) cluster.launch(id);
+    assert(reply_dropped(config, 0));
+    cluster.kill(0);
+    cluster.launch(0);
+    assert(reply_dropped(config, 0));
+    assert(count(cluster.server_log(0), "faults: blocked none; reply loss 100.0%") == 2);
+    assert(tool(cluster, "heal 0") == 0);
+    assert(!reply_dropped(config, 0));
+    std::puts("6. --reply-loss: replies dropped from the start and after a restart; heal clears "
+              "it: ok");
+}
+
 int main() {
     partition();
     unsafe_partition();
     reply_loss(17130, true);
     reply_loss(17135, false);
+    startup_loss();
 
-    // 6. The tool rejects bad commands.
+    // 7. The tool rejects bad commands.
     ProcessCluster cluster(17140);
     assert(tool(cluster, "set 0 --loss 2") != 0);
     assert(tool(cluster, "set 9") != 0);
     assert(tool(cluster, "set 0 --block 1,x") != 0);
     assert(tool(cluster, "leader 1") != 0);
     assert(tool(cluster, "heal 0") != 0);  // no server is running
-    std::puts("6. bad fault commands rejected: ok");
+    std::puts("7. bad fault commands rejected: ok");
 
     std::puts("all fault tests passed");
 }

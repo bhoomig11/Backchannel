@@ -1,10 +1,12 @@
 #include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "../protocol/config.h"
+#include "../protocol/fault_messages.h"
 #include "raft_log.h"
 #include "server.h"
 #include "wall_clock.h"
@@ -15,8 +17,7 @@ static int usage_error(const std::string &error) {
     std::fprintf(stderr,
                  "error: %s\n"
                  "usage: server --me ID --data-dir DIR [--batch] [--no-dedup] [--unsafe-reads]\n"
-                 "              --server ID:GROUP:HOST:PORT "
-                 "[--server ...]\n",
+                 "              [--reply-loss RATE] --server ID:GROUP:HOST:PORT [--server ...]\n",
                  error.c_str());
     return 2;
 }
@@ -41,6 +42,14 @@ int main(int argc, char **argv) {
             options.dedup = false;
         } else if (args[i] == "--unsafe-reads") {
             options.unsafe_reads = true;
+        } else if (args[i] == "--reply-loss" && i + 1 < args.size()) {
+            const char *text = args[i + 1].c_str();
+            char *end = nullptr;
+            double rate = std::strtod(text, &end);
+            if (end == text || *end != '\0' || !(rate >= 0 && rate <= 1)) {
+                return usage_error("--reply-loss must be between 0 and 1");
+            }
+            options.reply_loss_ppm = static_cast<std::uint32_t>(rate * fault::kAllReplies + 0.5);
         }
     }
     if (data_dir.empty()) {
