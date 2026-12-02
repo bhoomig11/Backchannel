@@ -29,6 +29,9 @@ struct RaftOptions {
     // Off: one entry per AppendEntries and one fsync per client entry.
     // On: up to 1 MB per AppendEntries, and waiting client entries share one fsync.
     bool batch = false;
+    // Serve a Get without the heartbeat round. Only for the Experiment 4 control:
+    // a deposed leader can then return stale data.
+    bool unsafe_reads = false;
 };
 
 // One Raft replica. Except for start(), the caller must hold the mutex.
@@ -50,7 +53,8 @@ class Raft {
     Outcome replicate(raft::Entry entry, std::unique_lock<std::mutex> &lock);
 
     // ok once a Get may read the store: this leader has committed an entry of its
-    // term and applied everything committed at the start. Waits up to 900 ms.
+    // term, a majority still accepts it as leader, and it has applied everything
+    // committed when the read started. Waits up to 900 ms.
     Outcome read_barrier(std::unique_lock<std::mutex> &lock);
 
     raft::VoteReply on_request_vote(const raft::RequestVote &request);
@@ -79,6 +83,8 @@ class Raft {
         Clock::time_point next_heartbeat;
         std::uint64_t next_index = 1;
         std::uint64_t match_index = 0;
+        std::uint64_t sent_round = 0;   // round_ when the last AppendEntries was sent
+        std::uint64_t acked_round = 0;  // highest sent_round answered in this term
     };
 
     static constexpr int kPeerTimeoutMs = 100;
@@ -100,7 +106,7 @@ class Raft {
     Apply apply_;
     std::condition_variable peers_cv_;    // new entries, or a role change
     std::condition_variable commit_cv_;   // commit_index_ advanced
-    std::condition_variable applied_cv_;  // last_applied_ advanced, or the term changed
+    std::condition_variable clients_cv_;  // applied, read round acked, or term changed
     std::condition_variable flush_cv_;    // pending_ is not empty
     std::vector<Peer> peers_;  // never resized: peer threads hold references
     Role role_ = Role::follower;
@@ -108,6 +114,7 @@ class Raft {
     std::size_t votes_ = 0;
     std::uint64_t commit_index_ = 0;
     std::uint64_t last_applied_ = 0;
+    std::uint64_t round_ = 0;  // read rounds requested; never reset, so old acks never count
     std::vector<raft::Entry> pending_;  // batch only: proposed, not yet in the log
     Clock::time_point election_deadline_;
     std::mt19937 rng_;
@@ -124,7 +131,9 @@ class Raft {
                                            const ServerInfo &peer,
                                            const std::string &request);
     void handle_vote_reply(Peer &peer, std::uint64_t sent_term, const raft::VoteReply &reply);
-    void handle_append_reply(Peer &peer, std::uint64_t sent_term, const raft::AppendReply &reply);
+    void handle_append_reply(Peer &peer, std::uint64_t sent_term, std::uint64_t sent_round,
+                             const raft::AppendReply &reply);
+    std::size_t acked(std::uint64_t round) const;  // this server and the peers that acked
     void advance_commit();
     std::uint64_t propose(raft::Entry entry);  // returns the entry's index
 

@@ -17,7 +17,7 @@ using store::Response;
 // Raft applies each committed entry to state_, which is the only writer of the store.
 Server::Server(Config config, std::uint32_t me, RaftLog log, ServerOptions options)
     : config_(std::move(config)), me_(me), state_(options.dedup),
-      raft_(config_, me_, std::move(log), mutex_, RaftOptions{options.batch},
+      raft_(config_, me_, std::move(log), mutex_, RaftOptions{options.batch, options.unsafe_reads},
             [this](const raft::Entry &entry) { state_.apply(entry); }),
       handler_(config_, me_, state_.store()) {}
 

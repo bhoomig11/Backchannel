@@ -18,6 +18,7 @@ namespace backchannel::server {
 struct ServerOptions {
     bool batch = false;  // see RaftOptions
     bool dedup = true;   // off only for the Experiment 3 control run
+    bool unsafe_reads = false;  // see RaftOptions; only for the Experiment 4 control run
 };
 
 // One replica: listens on its port and serves each connection on its own thread.
