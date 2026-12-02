@@ -15,7 +15,7 @@ namespace backchannel::store {
 // A frame whose length prefix exceeds this is corrupt: close the connection.
 inline constexpr std::uint32_t MAX_FRAME = 4u * 1024 * 1024;  // 4 MiB
 
-// First byte of every frame's payload. 7 and 8 are reserved for fault injection.
+// First byte of every frame's payload.
 enum class MessageType : std::uint8_t {
     client_request = 1,
     client_response = 2,
@@ -23,6 +23,8 @@ enum class MessageType : std::uint8_t {
     vote_reply = 4,
     append_entries = 5,
     append_reply = 6,
+    fault_control = 7,
+    fault_reply = 8,
 };
 
 // An Append value: one encoded message record, at most 256 bytes.

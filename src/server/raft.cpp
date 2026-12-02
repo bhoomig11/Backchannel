@@ -31,10 +31,11 @@ unsigned long long ull(std::uint64_t value) {
 } // namespace
 
 Raft::Raft(const Config &config, std::uint32_t me, RaftLog log, std::mutex &mutex,
-           RaftOptions options, Apply apply)
+           RaftOptions options, FaultInjector &faults, Apply apply)
     : config_(config), me_(me), group_(config.servers[me].group),
       majority_(config.groups[group_].size() / 2 + 1), log_(std::move(log)), mutex_(mutex),
-      options_(options), apply_(std::move(apply)), rng_(std::random_device{}() ^ me) {
+      options_(options), faults_(faults), apply_(std::move(apply)),
+      rng_(std::random_device{}() ^ me) {
     for (std::uint32_t id : config_.groups[group_]) {
         if (id != me_) {
             Peer peer;
@@ -355,6 +356,10 @@ std::optional<std::string> Raft::call(const Connector &connector,
                                       std::optional<Socket> &connection,
                                       const ServerInfo &peer,
                                       const std::string &request) {
+    if (faults_.blocked(peer.id)) {
+        connection.reset();  // a partition: as if the network dropped everything
+        return std::nullopt;
+    }
     if (!connection) {
         connection = connector.connect_to(peer.host, peer.port);
         if (!connection) {
@@ -453,6 +458,11 @@ void Raft::advance_commit() {
 
 void Raft::step_down(std::uint64_t new_term) {
     save_state(new_term, std::nullopt);
+    // A leader's timer is not running, so its deadline is long past: without a fresh
+    // one, a deposed leader would start an election at once and disrupt the new leader.
+    if (role_ == Role::leader) {
+        reset_election_timer();
+    }
     role_ = Role::follower;
     leader_.reset();
     votes_ = 0;

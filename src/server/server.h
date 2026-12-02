@@ -9,6 +9,7 @@
 #include "../protocol/config.h"
 #include "../protocol/socket.h"
 #include "handler.h"
+#include "fault_injector.h"
 #include "raft.h"
 #include "raft_log.h"
 #include "state_machine.h"
@@ -36,8 +37,9 @@ class Server {
     Config config_;
     std::uint32_t me_;
     std::mutex mutex_;     // guards state_, raft_ and handler_
+    FaultInjector faults_;
     StateMachine state_;
-    Raft raft_;            // refers to config_, mutex_ and state_, so declared after them
+    Raft raft_;            // refers to config_, mutex_, faults_ and state_, so declared after them
     Handler handler_;      // refers to config_ and state_
 
     void serve(Socket socket);
