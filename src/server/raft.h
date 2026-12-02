@@ -118,6 +118,9 @@ class Raft {
     std::uint64_t last_applied_ = 0;
     std::uint64_t round_ = 0;  // read rounds requested; never reset, so old acks never count
     std::vector<raft::Entry> pending_;  // batch only: proposed, not yet in the log
+    // leaderCommit of the first AppendEntries after the start that names a commit.
+    std::optional<std::uint64_t> catch_up_target_;
+    bool caught_up_ = false;
     Clock::time_point election_deadline_;
     std::mt19937 rng_;
     std::tuple<std::uint64_t, Role, std::optional<std::uint32_t>> last_noted_{0, Role::follower,
@@ -145,6 +148,7 @@ class Raft {
     void reset_election_timer();
     void save_state(std::uint64_t term, std::optional<std::uint32_t> voted_for);
     void note_state();  // logs a role, term or leader change to stderr
+    void note_caught_up();
     [[noreturn]] void fatal(const char *what) const;
 };
 

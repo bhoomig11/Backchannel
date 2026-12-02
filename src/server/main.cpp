@@ -7,6 +7,7 @@
 #include "../protocol/config.h"
 #include "raft_log.h"
 #include "server.h"
+#include "wall_clock.h"
 
 using namespace backchannel;
 
@@ -46,6 +47,9 @@ int main(int argc, char **argv) {
         return usage_error("missing --data-dir");
     }
 
+    // With the "started" line that follows, this line shows how long loading the log took.
+    std::fprintf(stderr, "%.3f server %u: opening the log in %s\n", server::wall_seconds(),
+                 *result.me, data_dir.c_str());
     std::optional<server::RaftLog> log = server::RaftLog::open(data_dir);
     if (!log) {
         std::fprintf(stderr, "server %u: cannot open the raft log in %s\n", *result.me,

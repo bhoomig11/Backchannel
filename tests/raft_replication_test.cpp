@@ -27,6 +27,27 @@ static std::vector<int> others(int id) {
     return out;
 }
 
+// The index in the last "caught up to index N" line of a server's log, or 0 if no
+// such line comes within 2 s after `lines` of them.
+static unsigned long long caught_up(const ProcessCluster &cluster, int id, int lines) {
+    const std::string marker = "caught up to index ";
+    for (int tries = 0; tries < 200; ++tries) {
+        std::string log = cluster.server_log(id);
+        int found = 0;
+        std::size_t last = std::string::npos;
+        for (std::size_t at = log.find(marker); at != std::string::npos;
+             at = log.find(marker, at + 1)) {
+            ++found;
+            last = at;
+        }
+        if (found > lines) {
+            return std::stoull(log.substr(last + marker.size()));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return 0;
+}
+
 // One Append sent straight to a server; true if any reply came back within 2 s.
 static bool raw_append_replied(const Config &config, int id, const std::string &text) {
     auto record = encode_record({"mallory", text, 42, 1});
@@ -71,10 +92,13 @@ static void scenario(std::uint16_t base_port, bool batch) {
     std::printf("%s: 1. follower crash: slowest of 10 writes %.3fs: ok\n", mode, worst);
 
     // 2. Catch-up: restart it, then crash the other follower. Commits now need the
-    //    restarted follower, so they succeed only if it caught up.
+    //    restarted follower, so they succeed only if it caught up. Its first start
+    //    logged one "caught up" line; the restart logs a second one, at least at the
+    //    leader's commit when it came back: the noop and 40 messages.
     cluster.launch(followers[0]);
     cluster.kill(followers[1]);
     post_n(10);
+    assert(caught_up(cluster, followers[0], 1) >= 41);
     cluster.launch(followers[1]);
     std::printf("%s: 2. restarted follower caught up and commits: ok\n", mode);
 

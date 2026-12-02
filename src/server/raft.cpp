@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "../protocol/messages.h"
+#include "wall_clock.h"
 
 namespace backchannel::server {
 
@@ -18,11 +19,6 @@ using raft::RequestVote;
 using raft::VoteReply;
 
 namespace {
-
-double wall_seconds() {
-    using namespace std::chrono;
-    return duration<double>(system_clock::now().time_since_epoch()).count();
-}
 
 unsigned long long ull(std::uint64_t value) {
     return static_cast<unsigned long long>(value);
@@ -141,6 +137,12 @@ AppendReply Raft::on_append_entries(const AppendEntries &request) {
     if (commit > commit_index_) {
         commit_index_ = commit;
         commit_cv_.notify_all();
+    }
+    // A new leader sends leaderCommit 0 until its first entry commits, because the
+    // commit index is not saved on disk. 0 is not a real target.
+    if (!catch_up_target_ && request.leader_commit > 0) {
+        catch_up_target_ = request.leader_commit;
+        note_caught_up();
     }
     reply.success = true;
     reply.match_index = last_new;
@@ -267,6 +269,7 @@ void Raft::applier_loop() {
             ++last_applied_;
             apply_(log_.at(last_applied_));
         }
+        note_caught_up();
         clients_cv_.notify_all();
     }
 }
@@ -525,6 +528,17 @@ void Raft::note_state() {
         std::fprintf(stderr, "%.3f server %u: term %llu: %s\n", wall_seconds(), me_, ull(term()),
                      role_ == Role::leader ? "leader" : "candidate");
     }
+}
+
+// Logged once per start, when this server has applied everything that was committed when
+// it first heard from a leader. Experiment 2 measures the restart time with it.
+void Raft::note_caught_up() {
+    if (caught_up_ || !catch_up_target_ || last_applied_ < *catch_up_target_) {
+        return;
+    }
+    caught_up_ = true;
+    std::fprintf(stderr, "%.3f server %u: caught up to index %llu\n", wall_seconds(), me_,
+                 ull(*catch_up_target_));
 }
 
 void Raft::fatal(const char *what) const {

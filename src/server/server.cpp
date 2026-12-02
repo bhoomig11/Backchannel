@@ -1,6 +1,5 @@
 #include "server.h"
 
-#include <chrono>
 #include <cstdio>
 #include <thread>
 #include <utility>
@@ -9,21 +8,13 @@
 #include "../protocol/messages.h"
 #include "../protocol/fault_messages.h"
 #include "../protocol/raft_messages.h"
+#include "wall_clock.h"
 
 namespace backchannel::server {
 
 using store::MessageType;
 using store::Request;
 using store::Response;
-
-namespace {
-
-double wall_seconds() {
-    using namespace std::chrono;
-    return duration<double>(system_clock::now().time_since_epoch()).count();
-}
-
-} // namespace
 
 // Raft applies each committed entry to state_, which is the only writer of the store.
 Server::Server(Config config, std::uint32_t me, RaftLog log, ServerOptions options)
