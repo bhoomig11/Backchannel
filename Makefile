@@ -12,7 +12,7 @@ LIB_OBJ      := $(patsubst src/%.cpp,$(BUILD)/%.o,$(PROTOCOL_SRC) $(CLIENT_SRC) 
 SERVER_BIN := $(BUILD)/bin/server
 CHAT_BIN   := $(BUILD)/bin/chat
 
-TESTS := record_test shard_test config_test client_test handler_test server_test raft_messages_test
+TESTS := record_test shard_test config_test client_test handler_test server_test raft_messages_test raft_log_test
 TEST_BIN := $(addprefix $(BUILD)/tests/,$(TESTS))
 
 .PHONY: all test clean

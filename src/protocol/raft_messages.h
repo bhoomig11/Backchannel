@@ -1,6 +1,7 @@
 #ifndef BACKCHANNEL_RAFT_MESSAGES_H
 #define BACKCHANNEL_RAFT_MESSAGES_H
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -52,6 +53,9 @@ struct AppendReply {
     std::uint64_t conflict_index;  // on failure: where the leader backs up to; 0 if unused
     std::uint64_t conflict_term;   // on failure: the follower's term at the conflict; 0 if unused
 };
+
+// Encoded size of an entry besides its key and value.
+inline constexpr std::size_t ENTRY_OVERHEAD = 33;
 
 // Entry encoding, also used for records in the log file. decode_entry rejects
 // a bad kind, a noop with any non-empty field, truncation or trailing bytes.

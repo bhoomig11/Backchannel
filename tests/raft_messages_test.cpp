@@ -32,7 +32,7 @@ int main() {
     // Entry: 8 + 1 + 8 + 8 + 4 + 4 = 33 bytes of overhead, big-endian.
     Entry e = append_entry(0x0102030405060708ULL, std::string("k\0ey", 4), "v\xff");
     std::string eb = encode_entry(e);
-    assert(eb.size() == 33 + 4 + 2);
+    assert(eb.size() == ENTRY_OVERHEAD + 4 + 2);
     assert(eb[0] == 1 && eb[7] == 8 && eb[8] == 1);
     auto ed = decode_entry(eb);
     assert(ed && same(*ed, e));
