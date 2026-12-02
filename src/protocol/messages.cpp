@@ -12,7 +12,7 @@ using wire::Reader;
 
 constexpr auto kMaxOp = static_cast<std::uint16_t>(Request::Operation::get);
 constexpr auto kMaxStatus = static_cast<std::uint16_t>(Response::Status::history_too_large);
-constexpr auto kMaxType = static_cast<std::uint8_t>(MessageType::append_reply);
+constexpr auto kMaxType = static_cast<std::uint8_t>(MessageType::fault_reply);
 
 } // namespace
 

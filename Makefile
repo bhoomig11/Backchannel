@@ -14,7 +14,8 @@ CHAT_BIN   := $(BUILD)/bin/chat
 WORKLOAD_BIN := $(BUILD)/bin/workload
 
 TESTS := record_test shard_test config_test client_test handler_test server_test raft_messages_test raft_log_test raft_rules_test raft_election_test raft_replication_test \
-         state_machine_test dedup_test read_test op_log_test workload_test
+         state_machine_test dedup_test read_test op_log_test workload_test \
+         fault_messages_test
 TEST_BIN := $(addprefix $(BUILD)/tests/,$(TESTS))
 
 .PHONY: all test clean

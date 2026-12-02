@@ -129,9 +129,10 @@ int main() {
     assert(!unmarshal_append_reply(hbb));
     assert(!store::unmarshal_request(rvb));
 
-    // message_type: 1..6 are known, 0 and 7+ are not.
+    // message_type: 1..8 are known, 0 and 9+ are not.
     assert(!store::message_type(std::string(1, '\0')));
-    assert(!store::message_type(std::string(1, '\x07')));
+    assert(store::message_type(std::string(1, '\x08')) == MessageType::fault_reply);
+    assert(!store::message_type(std::string(1, '\x09')));
     assert(!store::message_type(""));
 
     std::puts("all raft message tests passed");
