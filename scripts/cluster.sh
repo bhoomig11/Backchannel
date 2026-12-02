@@ -75,7 +75,7 @@ hosts() { printf '%s\n' "${HOSTS[@]}" | sort -u; }
 launch() {
     local id=$1
     run_on "${HOSTS[$id]}" "mkdir -p '$DATA/server-$id' '$LOGS' && chmod 700 '$DATA' || exit 1
-nohup '$BIN' --me $id$ARGS > '$LOGS/server-$id.log' 2>&1 < /dev/null &
+nohup '$BIN' --me $id --data-dir '$DATA/server-$id'$ARGS > '$LOGS/server-$id.log' 2>&1 < /dev/null &
 echo \$! > '$(pidfile "$id")'"
 }
 

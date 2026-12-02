@@ -13,7 +13,7 @@ using Status = Response::Status;
 Handler::Handler(const Config &config, std::uint32_t me, Store &store)
     : config_(config), me_(me), group_(config.servers[me].group), store_(store) {}
 
-Response Handler::handle(const Request &request) {
+Response Handler::handle(const Request &request, const Leadership &leadership) {
     Response reply{request.client_id, request.seq_no, Status::ok, me_, group_, std::nullopt, ""};
 
     if (group_for_key(request.key, config_.groups.size()) != group_) {
@@ -25,13 +25,14 @@ Response Handler::handle(const Request &request) {
         reply.status = Status::too_large;
         return reply;
     }
-    if (!is_leader()) {
+    if (!leadership.is_leader) {
         reply.status = Status::not_leader;
-        reply.hint = leader();
+        reply.hint = leadership.hint;
         return reply;
     }
 
     if (request.op == Request::Operation::append) {
+        // Step 3 only: applied on the leader alone. Step 4 replicates it first.
         store_.append(request.key, request.value);
         return reply;
     }
@@ -45,14 +46,6 @@ Response Handler::handle(const Request &request) {
         reply.value = std::move(*history);
     }
     return reply;
-}
-
-bool Handler::is_leader() const {
-    return me_ == leader();
-}
-
-std::uint32_t Handler::leader() const {
-    return config_.groups[group_].front();
 }
 
 } // namespace backchannel::server

@@ -1,0 +1,344 @@
+#include "raft.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <thread>
+#include <utility>
+
+#include "../protocol/messages.h"
+
+namespace backchannel::server {
+
+using raft::AppendEntries;
+using raft::AppendReply;
+using raft::Entry;
+using raft::RequestVote;
+using raft::VoteReply;
+
+namespace {
+
+double wall_seconds() {
+    using namespace std::chrono;
+    return duration<double>(system_clock::now().time_since_epoch()).count();
+}
+
+unsigned long long ull(std::uint64_t value) {
+    return static_cast<unsigned long long>(value);
+}
+
+} // namespace
+
+Raft::Raft(const Config &config, std::uint32_t me, RaftLog log, std::mutex &mutex)
+    : config_(config), me_(me), group_(config.servers[me].group),
+      majority_(config.groups[group_].size() / 2 + 1), log_(std::move(log)), mutex_(mutex),
+      rng_(std::random_device{}() ^ me) {
+    for (std::uint32_t id : config_.groups[group_]) {
+        if (id != me_) {
+            Peer peer;
+            peer.info = config_.servers[id];
+            peers_.push_back(std::move(peer));
+        }
+    }
+    reset_election_timer();
+    last_noted_ = {term(), role_, leader_};
+    std::fprintf(stderr, "%.3f server %u: started, term %llu, log %llu entries\n", wall_seconds(),
+                 me_, ull(term()), ull(log_.last_index()));
+}
+
+void Raft::start() {
+    std::thread(&Raft::ticker_loop, this).detach();
+    for (Peer &peer : peers_) {
+        std::thread(&Raft::peer_loop, this, std::ref(peer)).detach();
+    }
+}
+
+VoteReply Raft::on_request_vote(const RequestVote &request) {
+    if (request.term > term()) {
+        step_down(request.term);
+    }
+    VoteReply reply{term(), false};
+    if (request.term < term()) {
+        return reply;
+    }
+    std::uint64_t last = log_.last_index();
+    std::uint64_t last_term = log_.term_at(last);
+    bool up_to_date = request.last_log_term > last_term ||
+                      (request.last_log_term == last_term && request.last_log_index >= last);
+    if (up_to_date && (!voted_for() || *voted_for() == request.candidate_id)) {
+        if (voted_for() != request.candidate_id) {
+            save_state(term(), request.candidate_id);
+        }
+        reset_election_timer();
+        reply.granted = true;
+    }
+    return reply;
+}
+
+AppendReply Raft::on_append_entries(const AppendEntries &request) {
+    if (request.term > term()) {
+        step_down(request.term);
+    }
+    AppendReply reply{term(), false, 0, 0, 0};
+    if (request.term < term()) {
+        return reply;
+    }
+    become_follower(request.leader_id);
+    reset_election_timer();
+
+    std::uint64_t prev = request.prev_log_index;
+    if (prev > log_.last_index()) {
+        reply.conflict_index = log_.last_index() + 1;
+        return reply;
+    }
+    if (log_.term_at(prev) != request.prev_log_term) {
+        std::uint64_t conflict = log_.term_at(prev);
+        std::uint64_t first = prev;
+        while (first > 1 && log_.term_at(first - 1) == conflict) {
+            --first;
+        }
+        reply.conflict_term = conflict;
+        reply.conflict_index = first;
+        return reply;
+    }
+
+    // Cut the log only at a real conflict, never for a late or duplicate request.
+    std::size_t i = 0;
+    for (; i < request.entries.size(); ++i) {
+        std::uint64_t index = prev + 1 + i;
+        if (index > log_.last_index()) {
+            break;
+        }
+        if (log_.term_at(index) != request.entries[i].term) {
+            if (index <= commit_index_) {
+                fatal("leader conflicts with a committed entry");
+            }
+            if (!log_.truncate_from(index)) {
+                fatal("cannot truncate the log");
+            }
+            break;
+        }
+    }
+    if (i < request.entries.size()) {
+        std::vector<Entry> fresh(request.entries.begin() + static_cast<std::ptrdiff_t>(i),
+                                 request.entries.end());
+        if (!log_.append(fresh)) {
+            fatal("cannot append to the log");
+        }
+    }
+
+    std::uint64_t last_new = prev + request.entries.size();
+    if (request.leader_commit > commit_index_) {
+        commit_index_ = std::max(commit_index_, std::min(request.leader_commit, last_new));
+    }
+    reply.success = true;
+    reply.match_index = last_new;
+    return reply;
+}
+
+Leadership Raft::leadership() const {
+    return {role_ == Role::leader, leader_};
+}
+
+bool Raft::is_peer(std::uint32_t id) const {
+    return id != me_ && id < config_.servers.size() && config_.servers[id].group == group_;
+}
+
+void Raft::start_election() {
+    save_state(term() + 1, me_);
+    role_ = Role::candidate;
+    leader_.reset();
+    votes_ = 1;
+    reset_election_timer();
+    Clock::time_point now = Clock::now();
+    for (Peer &peer : peers_) {
+        peer.vote_pending = true;
+        peer.retry_at = now;
+    }
+    note_state();
+    if (votes_ >= majority_) {
+        become_leader();
+    }
+    peers_cv_.notify_all();
+}
+
+void Raft::ticker_loop() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (true) {
+        lock.unlock();
+        std::this_thread::sleep_for(kTick);
+        lock.lock();
+        if (role_ != Role::leader && Clock::now() >= election_deadline_) {
+            start_election();
+        }
+    }
+}
+
+void Raft::peer_loop(Peer &peer) {
+    Connector connector(kPeerTimeoutMs);
+    std::optional<Socket> connection;  // used only by this thread
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (true) {
+        Clock::time_point now = Clock::now();
+        std::uint64_t sent_term = term();
+        bool is_vote = false;
+        std::string request;
+        if (role_ == Role::candidate && peer.vote_pending && now >= peer.retry_at) {
+            std::uint64_t last = log_.last_index();
+            request = raft::marshal_request_vote({term(), me_, last, log_.term_at(last)});
+            is_vote = true;
+        } else if (role_ == Role::leader && now >= peer.next_heartbeat) {
+            std::uint64_t prev = peer.next_index - 1;
+            request = raft::marshal_append_entries(
+                {term(), me_, prev, log_.term_at(prev), commit_index_, {}}
+            );
+            peer.next_heartbeat = now + kHeartbeat;
+        } else {
+            Clock::time_point wake = now + std::chrono::seconds(1);
+            if (role_ == Role::leader) {
+                wake = peer.next_heartbeat;
+            } else if (role_ == Role::candidate && peer.vote_pending) {
+                wake = peer.retry_at;
+            }
+            peers_cv_.wait_until(lock, wake);
+            continue;
+        }
+
+        lock.unlock();
+        std::optional<std::string> reply = call(connector, connection, peer.info, request);
+        std::optional<VoteReply> vote;
+        std::optional<AppendReply> append;
+        if (reply && is_vote) {
+            vote = raft::unmarshal_vote_reply(*reply);
+        } else if (reply) {
+            append = raft::unmarshal_append_reply(*reply);
+        }
+        if (!vote && !append) {
+            connection.reset();
+        }
+        lock.lock();
+
+        if (vote) {
+            handle_vote_reply(peer, sent_term, *vote);
+        } else if (append) {
+            handle_append_reply(sent_term, *append);
+        } else {
+            peer.retry_at = Clock::now() + kRetryDelay;
+        }
+    }
+}
+
+std::optional<std::string> Raft::call(const Connector &connector,
+                                      std::optional<Socket> &connection,
+                                      const ServerInfo &peer,
+                                      const std::string &request) {
+    if (!connection) {
+        connection = connector.connect_to(peer.host, peer.port);
+        if (!connection) {
+            return std::nullopt;
+        }
+    }
+    std::optional<std::string> reply;
+    if (store::write_frame(*connection, request)) {
+        reply = store::read_frame(*connection);
+    }
+    if (!reply) {
+        connection.reset();  // a late reply must not be read as the next one
+    }
+    return reply;
+}
+
+void Raft::handle_vote_reply(Peer &peer, std::uint64_t sent_term, const VoteReply &reply) {
+    if (reply.term > term()) {
+        step_down(reply.term);
+        return;
+    }
+    if (role_ != Role::candidate || term() != sent_term || !peer.vote_pending) {
+        return;  // a reply from an older election
+    }
+    peer.vote_pending = false;
+    if (reply.granted && ++votes_ >= majority_) {
+        become_leader();
+    }
+}
+
+void Raft::handle_append_reply(std::uint64_t sent_term, const AppendReply &reply) {
+    if (reply.term > term()) {
+        step_down(reply.term);
+        return;
+    }
+    if (role_ != Role::leader || term() != sent_term) {
+        return;
+    }
+    // Step 4: update next_index, match_index and the commit index.
+}
+
+void Raft::step_down(std::uint64_t new_term) {
+    save_state(new_term, std::nullopt);
+    role_ = Role::follower;
+    leader_.reset();
+    votes_ = 0;
+    note_state();
+}
+
+void Raft::become_follower(std::uint32_t leader) {
+    if (role_ == Role::leader) {
+        fatal("two leaders in one term");
+    }
+    role_ = Role::follower;
+    leader_ = leader;
+    votes_ = 0;
+    note_state();
+}
+
+void Raft::become_leader() {
+    role_ = Role::leader;
+    leader_ = me_;
+    Clock::time_point now = Clock::now();
+    for (Peer &peer : peers_) {
+        peer.vote_pending = false;
+        peer.next_index = log_.last_index() + 1;
+        peer.match_index = 0;
+        peer.next_heartbeat = now;
+    }
+    note_state();
+    peers_cv_.notify_all();
+}
+
+void Raft::reset_election_timer() {
+    std::uniform_int_distribution<int> ms(kElectionMinMs, kElectionMaxMs);
+    election_deadline_ = Clock::now() + std::chrono::milliseconds(ms(rng_));
+}
+
+void Raft::save_state(std::uint64_t new_term, std::optional<std::uint32_t> vote) {
+    if (!log_.save_state(new_term, vote)) {
+        fatal("cannot save the term and vote");
+    }
+}
+
+void Raft::note_state() {
+    auto now = std::make_tuple(term(), role_, leader_);
+    if (now == last_noted_) {
+        return;
+    }
+    last_noted_ = now;
+    if (role_ == Role::follower && leader_) {
+        std::fprintf(stderr, "%.3f server %u: term %llu: follower, leader is server %u\n",
+                     wall_seconds(), me_, ull(term()), *leader_);
+    } else if (role_ == Role::follower) {
+        std::fprintf(stderr, "%.3f server %u: term %llu: follower, leader unknown\n",
+                     wall_seconds(), me_, ull(term()));
+    } else {
+        std::fprintf(stderr, "%.3f server %u: term %llu: %s\n", wall_seconds(), me_, ull(term()),
+                     role_ == Role::leader ? "leader" : "candidate");
+    }
+}
+
+void Raft::fatal(const char *what) const {
+    std::fprintf(stderr, "%.3f server %u: fatal: %s\n", wall_seconds(), me_, what);
+    std::fflush(stderr);
+    std::_Exit(1);
+}
+
+} // namespace backchannel::server

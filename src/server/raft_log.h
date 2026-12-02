@@ -21,9 +21,8 @@ std::uint32_t crc32(const std::string &bytes);
 // Every write is fsynced before it returns. Not thread-safe: the caller locks.
 class RaftLog {
   public:
-    // Loads both files, creating them if missing. A torn or corrupt record ends
-    // the log: it and everything after it are cut off. nullopt if the directory
-    // cannot be used or raft.state is corrupt.
+    // Loads both files, creating them if missing. A bad record and all records after
+    // it are cut off. nullopt if the directory is unusable or raft.state is corrupt.
     static std::optional<RaftLog> open(const std::string &dir);
 
     std::uint64_t last_index() const { return entries_.size(); }
@@ -35,7 +34,7 @@ class RaftLog {
     std::uint64_t term() const { return term_; }
     std::optional<std::uint32_t> voted_for() const { return voted_for_; }
 
-    // false on a write or fsync error: the disk state is unknown, so the caller must exit.
+    // false on a write or fsync error. The caller must then exit.
     bool append(const std::vector<raft::Entry> &entries);
     bool truncate_from(std::uint64_t index);  // drops index and later
     bool save_state(std::uint64_t term, std::optional<std::uint32_t> voted_for);

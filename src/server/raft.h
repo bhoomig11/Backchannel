@@ -1,0 +1,107 @@
+#ifndef BACKCHANNEL_RAFT_H
+#define BACKCHANNEL_RAFT_H
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "../protocol/config.h"
+#include "../protocol/connector.h"
+#include "../protocol/raft_messages.h"
+#include "../protocol/socket.h"
+#include "raft_log.h"
+
+namespace backchannel::server {
+
+struct Leadership {
+    bool is_leader;
+    std::optional<std::uint32_t> hint;  // the current term's leader, if known
+};
+
+// One Raft replica. Except for start(), the caller must hold the mutex.
+class Raft {
+  public:
+    Raft(const Config &config, std::uint32_t me, RaftLog log, std::mutex &mutex);
+
+    // Launches the ticker and one thread per peer. Call once.
+    void start();
+
+    raft::VoteReply on_request_vote(const raft::RequestVote &request);
+    raft::AppendReply on_append_entries(const raft::AppendEntries &request);
+
+    Leadership leadership() const;
+    bool is_peer(std::uint32_t id) const;  // in this group, not this server
+
+    // Called by the ticker; public for tests.
+    void start_election();
+
+    std::uint64_t term() const { return log_.term(); }
+    std::optional<std::uint32_t> voted_for() const { return log_.voted_for(); }
+    std::uint64_t commit_index() const { return commit_index_; }
+    const RaftLog &log() const { return log_; }
+
+  private:
+    using Clock = std::chrono::steady_clock;
+    enum class Role { follower, candidate, leader };
+
+    struct Peer {
+        ServerInfo info;
+        bool vote_pending = false;  // candidate: no reply yet in this term
+        Clock::time_point retry_at;
+        Clock::time_point next_heartbeat;
+        std::uint64_t next_index = 1;
+        std::uint64_t match_index = 0;
+    };
+
+    static constexpr int kPeerTimeoutMs = 100;
+    static constexpr std::chrono::milliseconds kHeartbeat{50};
+    static constexpr std::chrono::milliseconds kRetryDelay{50};
+    static constexpr std::chrono::milliseconds kTick{10};
+    static constexpr int kElectionMinMs = 250;
+    static constexpr int kElectionMaxMs = 500;
+
+    const Config &config_;
+    std::uint32_t me_;
+    std::uint32_t group_;
+    std::size_t majority_;
+    RaftLog log_;
+    std::mutex &mutex_;
+    std::condition_variable peers_cv_;
+    std::vector<Peer> peers_;  // never resized: peer threads hold references
+    Role role_ = Role::follower;
+    std::optional<std::uint32_t> leader_;  // the current term's leader, if known
+    std::size_t votes_ = 0;
+    std::uint64_t commit_index_ = 0;
+    Clock::time_point election_deadline_;
+    std::mt19937 rng_;
+    std::tuple<std::uint64_t, Role, std::optional<std::uint32_t>> last_noted_{0, Role::follower,
+                                                                             std::nullopt};
+
+    void ticker_loop();
+    void peer_loop(Peer &peer);
+    // Sends one request and reads its reply. nullopt on failure, and the connection is closed.
+    static std::optional<std::string> call(const Connector &connector,
+                                           std::optional<Socket> &connection,
+                                           const ServerInfo &peer,
+                                           const std::string &request);
+    void handle_vote_reply(Peer &peer, std::uint64_t sent_term, const raft::VoteReply &reply);
+    void handle_append_reply(std::uint64_t sent_term, const raft::AppendReply &reply);
+
+    void step_down(std::uint64_t term);  // adopts a higher term as a follower
+    void become_follower(std::uint32_t leader);
+    void become_leader();
+    void reset_election_timer();
+    void save_state(std::uint64_t term, std::optional<std::uint32_t> voted_for);
+    void note_state();  // logs a role, term or leader change to stderr
+    [[noreturn]] void fatal(const char *what) const;
+};
+
+} // namespace backchannel::server
+
+#endif // BACKCHANNEL_RAFT_H
