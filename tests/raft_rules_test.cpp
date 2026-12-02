@@ -30,7 +30,8 @@ static std::unique_ptr<Raft> open_raft(const Config &config, const std::string &
                                        std::mutex &mutex) {
     auto log = RaftLog::open(dir);
     assert(log);
-    return std::make_unique<Raft>(config, 0, std::move(*log), mutex, RaftOptions{},
+    static FaultInjector faults;
+    return std::make_unique<Raft>(config, 0, std::move(*log), mutex, RaftOptions{}, faults,
                                   [](const Entry &) {});
 }
 

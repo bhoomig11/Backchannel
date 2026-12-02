@@ -16,6 +16,7 @@
 #include "../protocol/connector.h"
 #include "../protocol/raft_messages.h"
 #include "../protocol/socket.h"
+#include "fault_injector.h"
 #include "raft_log.h"
 
 namespace backchannel::server {
@@ -42,7 +43,7 @@ class Raft {
 
     // apply runs under the mutex for each committed entry, in log order.
     Raft(const Config &config, std::uint32_t me, RaftLog log, std::mutex &mutex,
-         RaftOptions options, Apply apply);
+         RaftOptions options, FaultInjector &faults, Apply apply);
 
     // Launches the ticker, the applier, the flusher (batch only) and one thread per peer.
     // Call once.
@@ -103,6 +104,7 @@ class Raft {
     RaftLog log_;
     std::mutex &mutex_;
     RaftOptions options_;
+    FaultInjector &faults_;
     Apply apply_;
     std::condition_variable peers_cv_;    // new entries, or a role change
     std::condition_variable commit_cv_;   // commit_index_ advanced
@@ -126,10 +128,10 @@ class Raft {
     void flusher_loop();
     void peer_loop(Peer &peer);
     // Sends one request and reads its reply. nullopt on failure, and the connection is closed.
-    static std::optional<std::string> call(const Connector &connector,
-                                           std::optional<Socket> &connection,
-                                           const ServerInfo &peer,
-                                           const std::string &request);
+    std::optional<std::string> call(const Connector &connector,
+                                    std::optional<Socket> &connection,
+                                    const ServerInfo &peer,
+                                    const std::string &request);
     void handle_vote_reply(Peer &peer, std::uint64_t sent_term, const raft::VoteReply &reply);
     void handle_append_reply(Peer &peer, std::uint64_t sent_term, std::uint64_t sent_round,
                              const raft::AppendReply &reply);

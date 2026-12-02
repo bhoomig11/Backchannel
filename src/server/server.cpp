@@ -1,11 +1,13 @@
 #include "server.h"
 
+#include <chrono>
 #include <cstdio>
 #include <thread>
 #include <utility>
 
 #include "../protocol/listener.h"
 #include "../protocol/messages.h"
+#include "../protocol/fault_messages.h"
 #include "../protocol/raft_messages.h"
 
 namespace backchannel::server {
@@ -14,11 +16,20 @@ using store::MessageType;
 using store::Request;
 using store::Response;
 
+namespace {
+
+double wall_seconds() {
+    using namespace std::chrono;
+    return duration<double>(system_clock::now().time_since_epoch()).count();
+}
+
+} // namespace
+
 // Raft applies each committed entry to state_, which is the only writer of the store.
 Server::Server(Config config, std::uint32_t me, RaftLog log, ServerOptions options)
     : config_(std::move(config)), me_(me), state_(options.dedup),
       raft_(config_, me_, std::move(log), mutex_, RaftOptions{options.batch, options.unsafe_reads},
-            [this](const raft::Entry &entry) { state_.apply(entry); }),
+            faults_, [this](const raft::Entry &entry) { state_.apply(entry); }),
       handler_(config_, me_, state_.store()) {}
 
 int Server::run() {
@@ -44,8 +55,16 @@ int Server::run() {
 
 void Server::serve(Socket socket) {
     while (std::optional<std::string> frame = store::read_frame(socket)) {
+        bool client = store::message_type(*frame) == MessageType::client_request;
         std::optional<std::string> reply = dispatch(*frame);
-        if (!reply || !store::write_frame(socket, *reply)) {
+        if (!reply) {
+            return;
+        }
+        // A lost reply: the request took effect, and the client times out and retries.
+        if (client && faults_.drop_reply()) {
+            continue;
+        }
+        if (!store::write_frame(socket, *reply)) {
             return;
         }
     }
@@ -92,7 +111,8 @@ std::optional<std::string> Server::dispatch(const std::string &frame) {
     }
     if (type == MessageType::request_vote) {
         std::optional<raft::RequestVote> request = raft::unmarshal_request_vote(frame);
-        if (!request || !raft_.is_peer(request->candidate_id)) {
+        if (!request || !raft_.is_peer(request->candidate_id) ||
+            faults_.blocked(request->candidate_id)) {
             return std::nullopt;
         }
         std::lock_guard<std::mutex> lock(mutex_);
@@ -100,11 +120,21 @@ std::optional<std::string> Server::dispatch(const std::string &frame) {
     }
     if (type == MessageType::append_entries) {
         std::optional<raft::AppendEntries> request = raft::unmarshal_append_entries(frame);
-        if (!request || !raft_.is_peer(request->leader_id)) {
+        if (!request || !raft_.is_peer(request->leader_id) || faults_.blocked(request->leader_id)) {
             return std::nullopt;
         }
         std::lock_guard<std::mutex> lock(mutex_);
         return raft::marshal_append_reply(raft_.on_append_entries(*request));
+    }
+    if (type == MessageType::fault_control) {
+        std::optional<fault::FaultControl> control = fault::unmarshal_fault_control(frame);
+        if (!control) {
+            return std::nullopt;
+        }
+        faults_.set(std::move(control->blocked), control->loss_ppm);
+        std::fprintf(stderr, "%.3f server %u: faults: %s\n", wall_seconds(), me_,
+                     faults_.describe().c_str());
+        return fault::marshal_fault_reply({me_});
     }
     return std::nullopt;  // replies come back on our own connections, never here
 }
