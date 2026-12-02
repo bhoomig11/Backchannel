@@ -2,6 +2,8 @@
 #include "server/server.h"
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 #include <memory>
 #include <thread>
 using namespace backchannel;
@@ -21,9 +23,13 @@ static Config two_groups() {
 
 int main() {
     Config config = two_groups();
+    char root[] = "/tmp/server_test.XXXXXX";
+    assert(::mkdtemp(root));
     std::vector<std::unique_ptr<server::Server>> servers;
     for (std::uint32_t id = 0; id < 6; ++id) {
-        servers.push_back(std::make_unique<server::Server>(config, id));
+        auto log = server::RaftLog::open(std::string(root) + "/server-" + std::to_string(id));
+        assert(log);
+        servers.push_back(std::make_unique<server::Server>(config, id, std::move(*log)));
         std::thread([s = servers.back().get()] { s->run(); }).detach();
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -61,6 +67,8 @@ int main() {
     assert(busy.outcome == GetResult::Outcome::ok && busy.messages.size() == 400);
     std::puts("2. 8 threads x 50 concurrent appends to one channel: ok (400 messages)");
 
+    std::string cleanup = "rm -rf '" + std::string(root) + "'";
+    assert(std::system(cleanup.c_str()) == 0);
     std::puts("all server tests passed");
     std::fflush(stdout);
     std::_Exit(0);

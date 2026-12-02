@@ -15,10 +15,14 @@ namespace backchannel::store {
 // A frame whose length prefix exceeds this is corrupt: close the connection.
 inline constexpr std::uint32_t MAX_FRAME = 4u * 1024 * 1024;  // 4 MiB
 
-// First byte of every frame's payload. Raft messages take the next numbers.
+// First byte of every frame's payload. 7 and 8 are reserved for fault injection.
 enum class MessageType : std::uint8_t {
     client_request = 1,
     client_response = 2,
+    request_vote = 3,
+    vote_reply = 4,
+    append_entries = 5,
+    append_reply = 6,
 };
 
 // An Append value: one encoded message record, at most 256 bytes.

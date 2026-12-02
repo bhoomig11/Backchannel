@@ -7,6 +7,7 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$REPO/build/bin/server"
 LOGS="$REPO/logs"
 DATA="/tmp/$USER/backchannel"
+SERVER_FLAGS="${SERVER_FLAGS:-}"  # extra server flags, e.g. SERVER_FLAGS=--batch; set it for restart too
 READY_TIMEOUT=5
 STOP_TIMEOUT=2
 
@@ -75,7 +76,7 @@ hosts() { printf '%s\n' "${HOSTS[@]}" | sort -u; }
 launch() {
     local id=$1
     run_on "${HOSTS[$id]}" "mkdir -p '$DATA/server-$id' '$LOGS' && chmod 700 '$DATA' || exit 1
-nohup '$BIN' --me $id$ARGS > '$LOGS/server-$id.log' 2>&1 < /dev/null &
+nohup '$BIN' --me $id --data-dir '$DATA/server-$id' $SERVER_FLAGS$ARGS > '$LOGS/server-$id.log' 2>&1 < /dev/null &
 echo \$! > '$(pidfile "$id")'"
 }
 

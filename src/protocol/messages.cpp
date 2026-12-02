@@ -1,59 +1,18 @@
 #include "messages.h"
 
+#include "wire.h"
+
 namespace backchannel::store {
 
 namespace {
 
-// Big-endian, byte by byte.
-template <typename T>
-void put(std::string &out, T value) {
-    for (int shift = static_cast<int>(sizeof(T) - 1) * 8; shift >= 0; shift -= 8) {
-        out.push_back(static_cast<char>(value >> shift));
-    }
-}
-
-void put_bytes(std::string &out, const std::string &bytes) {
-    put(out, static_cast<std::uint32_t>(bytes.size()));
-    out += bytes;
-}
-
-// Bounds-checked reads from a payload.
-class Reader {
-  public:
-    explicit Reader(const std::string &in) : in_(in) {}
-
-    template <typename T>
-    bool get(T &out) {
-        if (in_.size() - pos_ < sizeof(T)) {
-            return false;
-        }
-        std::uint64_t value = 0;
-        for (std::size_t i = 0; i < sizeof(T); ++i) {
-            value = (value << 8) | static_cast<unsigned char>(in_[pos_++]);
-        }
-        out = static_cast<T>(value);
-        return true;
-    }
-
-    bool get_bytes(std::string &out) {
-        std::uint32_t len;
-        if (!get(len) || in_.size() - pos_ < len) {
-            return false;
-        }
-        out = in_.substr(pos_, len);
-        pos_ += len;
-        return true;
-    }
-
-    bool done() const { return pos_ == in_.size(); }
-
-  private:
-    const std::string &in_;
-    std::size_t pos_ = 0;
-};
+using wire::put;
+using wire::put_bytes;
+using wire::Reader;
 
 constexpr auto kMaxOp = static_cast<std::uint16_t>(Request::Operation::get);
 constexpr auto kMaxStatus = static_cast<std::uint16_t>(Response::Status::history_too_large);
+constexpr auto kMaxType = static_cast<std::uint8_t>(MessageType::append_reply);
 
 } // namespace
 
@@ -127,8 +86,7 @@ std::optional<MessageType> message_type(const std::string &payload) {
         return std::nullopt;
     }
     auto type = static_cast<std::uint8_t>(payload[0]);
-    if (type != static_cast<std::uint8_t>(MessageType::client_request) &&
-        type != static_cast<std::uint8_t>(MessageType::client_response)) {
+    if (type < static_cast<std::uint8_t>(MessageType::client_request) || type > kMaxType) {
         return std::nullopt;
     }
     return static_cast<MessageType>(type);

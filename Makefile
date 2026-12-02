@@ -12,7 +12,7 @@ LIB_OBJ      := $(patsubst src/%.cpp,$(BUILD)/%.o,$(PROTOCOL_SRC) $(CLIENT_SRC) 
 SERVER_BIN := $(BUILD)/bin/server
 CHAT_BIN   := $(BUILD)/bin/chat
 
-TESTS := record_test shard_test config_test client_test handler_test server_test
+TESTS := record_test shard_test config_test client_test handler_test server_test raft_messages_test raft_log_test raft_rules_test raft_election_test raft_replication_test
 TEST_BIN := $(addprefix $(BUILD)/tests/,$(TESTS))
 
 .PHONY: all test clean
@@ -29,6 +29,9 @@ $(CHAT_BIN): src/tools/chat.cpp $(LIB_OBJ)
 
 test: $(TEST_BIN)
 	@for t in $(TEST_BIN); do echo "== $$t"; $$t 2>/dev/null || exit 1; done
+
+# Starts real server processes.
+$(BUILD)/tests/raft_election_test $(BUILD)/tests/raft_replication_test: $(SERVER_BIN)
 
 $(BUILD)/tests/%: tests/%.cpp $(LIB_OBJ)
 	@mkdir -p $(@D)
