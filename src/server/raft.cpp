@@ -168,9 +168,35 @@ Raft::Outcome Raft::replicate(Entry entry, std::unique_lock<std::mutex> &lock) {
     }
     if (last_applied_ >= index) {
         // Another leader may have replaced the entry before it committed.
-        return log_.term_at(index) == sent_term ? Outcome::committed : Outcome::not_leader;
+        return log_.term_at(index) == sent_term ? Outcome::ok : Outcome::not_leader;
     }
     return still_waiting() ? Outcome::timed_out : Outcome::not_leader;
+}
+
+Raft::Outcome Raft::read_barrier(std::unique_lock<std::mutex> &lock) {
+    if (role_ != Role::leader) {
+        return Outcome::not_leader;
+    }
+    std::uint64_t read_term = term();
+    Clock::time_point deadline = Clock::now() + kCommitWait;
+    auto leading = [&] { return role_ == Role::leader && term() == read_term; };
+
+    // Until an entry of its own term commits, a new leader does not know which
+    // entries are committed. Its noop is that entry.
+    auto knows_commit = [&] { return !leading() || log_.term_at(commit_index_) == read_term; };
+    if (!applied_cv_.wait_until(lock, deadline, knows_commit)) {
+        return Outcome::timed_out;
+    }
+    if (!leading()) {
+        return Outcome::not_leader;
+    }
+
+    std::uint64_t read_index = commit_index_;
+    auto applied = [&] { return !leading() || last_applied_ >= read_index; };
+    if (!applied_cv_.wait_until(lock, deadline, applied)) {
+        return Outcome::timed_out;
+    }
+    return leading() ? Outcome::ok : Outcome::not_leader;
 }
 
 std::uint64_t Raft::propose(Entry entry) {

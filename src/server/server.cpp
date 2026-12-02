@@ -64,6 +64,15 @@ std::optional<std::string> Server::dispatch(const std::string &frame) {
             return store::marshal_response(*rejected);
         }
         if (request->op == Request::Operation::get) {
+            Raft::Outcome outcome = raft_.read_barrier(lock);
+            if (outcome == Raft::Outcome::timed_out) {
+                return std::nullopt;
+            }
+            if (outcome == Raft::Outcome::not_leader) {
+                Response reply = handler_.reply(*request, Response::Status::not_leader);
+                reply.hint = raft_.leadership().hint;
+                return store::marshal_response(reply);
+            }
             return store::marshal_response(handler_.read(*request));
         }
         Response reply = handler_.reply(*request, Response::Status::ok);

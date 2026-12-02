@@ -35,7 +35,7 @@ struct RaftOptions {
 class Raft {
   public:
     using Apply = std::function<void(const raft::Entry &)>;
-    enum class Outcome { committed, not_leader, timed_out };
+    enum class Outcome { ok, not_leader, timed_out };
 
     // apply runs under the mutex for each committed entry, in log order.
     Raft(const Config &config, std::uint32_t me, RaftLog log, std::mutex &mutex,
@@ -48,6 +48,10 @@ class Raft {
     // Adds the entry to the log and waits up to 900 ms for it to be applied.
     // Releases the lock while it waits.
     Outcome replicate(raft::Entry entry, std::unique_lock<std::mutex> &lock);
+
+    // ok once a Get may read the store: this leader has committed an entry of its
+    // term and applied everything committed at the start. Waits up to 900 ms.
+    Outcome read_barrier(std::unique_lock<std::mutex> &lock);
 
     raft::VoteReply on_request_vote(const raft::RequestVote &request);
     raft::AppendReply on_append_entries(const raft::AppendEntries &request);
