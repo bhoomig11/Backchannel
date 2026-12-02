@@ -20,6 +20,8 @@ struct AppendResult {
     enum class Outcome { ok, failed, unknown };  // unknown: may or may not have taken effect
     Outcome outcome;
     std::string error;
+    std::uint64_t seq = 0;  // (client_id, seq) names the message; 0 if never sent
+    int attempts = 0;       // requests sent, retries included
 };
 
 struct GetResult {
@@ -27,6 +29,8 @@ struct GetResult {
     Outcome outcome;
     std::vector<ChatMessage> messages;  // set only when ok
     std::string error;
+    std::uint64_t seq = 0;
+    int attempts = 0;
 };
 
 // Not thread-safe: one Client per thread.
@@ -37,6 +41,8 @@ class Client {
     AppendResult append(const std::string &channel, const std::string &sender,
                         const std::string &text);
     GetResult get(const std::string &channel);
+
+    std::uint64_t client_id() const { return client_id_; }
 
   private:
     using Clock = std::chrono::steady_clock;
@@ -58,9 +64,12 @@ class Client {
     std::uint32_t first_target(std::uint32_t group);
     std::uint32_t next_target(std::uint32_t group, std::uint32_t current) const;
 
-    // nullopt: retry cap reached.
+    static AppendResult append_result(const std::optional<store::Response> &reply);
+    static GetResult get_result(const std::optional<store::Response> &reply);
+
+    // nullopt: retry cap reached. attempts counts the requests sent.
     std::optional<store::Response> send_with_retries(const store::Request &request,
-                                                     std::uint32_t group);
+                                                     std::uint32_t group, int &attempts);
     // nullopt: timeout or error; the connection is dropped.
     std::optional<store::Response> try_once(std::uint32_t server,
                                             const store::Request &request);

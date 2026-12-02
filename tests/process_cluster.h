@@ -73,6 +73,13 @@ class ProcessCluster {
 
     const Config &config() const { return config_; }
 
+    // "--server ... --server ...", for the command line of a tool.
+    std::string server_args() const {
+        std::string out;
+        for (const std::string &a : args_) out += " " + a;
+        return out;
+    }
+
     void launch(int id) {
         std::vector<std::string> args = {"build/bin/server", "--me", std::to_string(id),
                                          "--data-dir", dir(id)};

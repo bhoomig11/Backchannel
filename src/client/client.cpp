@@ -40,7 +40,15 @@ AppendResult Client::append(const std::string &channel, const std::string &sende
 
     Request request{client_id_, next_seq_++, Request::Operation::append, key_for(channel),
                     record->message()};
-    std::optional<Response> reply = send_with_retries(request, group_for(request.key));
+    int attempts = 0;
+    std::optional<Response> reply = send_with_retries(request, group_for(request.key), attempts);
+    AppendResult result = append_result(reply);
+    result.seq = request.seq_no;
+    result.attempts = attempts;
+    return result;
+}
+
+AppendResult Client::append_result(const std::optional<Response> &reply) {
     if (!reply) {
         return {AppendResult::Outcome::unknown,
                 "no reply within 10 s; the message may or may not have been posted"};
@@ -60,7 +68,15 @@ AppendResult Client::append(const std::string &channel, const std::string &sende
 
 GetResult Client::get(const std::string &channel) {
     Request request{client_id_, next_seq_++, Request::Operation::get, key_for(channel), ""};
-    std::optional<Response> reply = send_with_retries(request, group_for(request.key));
+    int attempts = 0;
+    std::optional<Response> reply = send_with_retries(request, group_for(request.key), attempts);
+    GetResult result = get_result(reply);
+    result.seq = request.seq_no;
+    result.attempts = attempts;
+    return result;
+}
+
+GetResult Client::get_result(const std::optional<Response> &reply) {
     if (!reply) {
         return {GetResult::Outcome::failed, {}, "no reply within 10 s"};
     }
@@ -110,8 +126,8 @@ std::uint32_t Client::next_target(std::uint32_t group, std::uint32_t current) co
     return *it;
 }
 
-std::optional<Response> Client::send_with_retries(const Request &request,
-                                                  std::uint32_t group) {
+std::optional<Response> Client::send_with_retries(const Request &request, std::uint32_t group,
+                                                  int &attempts) {
     const Clock::time_point deadline = Clock::now() + kRetryCap;
     std::uint32_t target = first_target(group);
     std::vector<bool> failed(config_.servers.size(), false);  // since the last wait
@@ -123,6 +139,7 @@ std::optional<Response> Client::send_with_retries(const Request &request,
             std::this_thread::sleep_for(kElectionTimeoutMax);
             std::fill(failed.begin(), failed.end(), false);
         }
+        ++attempts;
         std::optional<Response> reply = try_once(target, request);
 
         if (!reply) {

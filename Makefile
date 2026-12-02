@@ -11,14 +11,15 @@ LIB_OBJ      := $(patsubst src/%.cpp,$(BUILD)/%.o,$(PROTOCOL_SRC) $(CLIENT_SRC) 
 
 SERVER_BIN := $(BUILD)/bin/server
 CHAT_BIN   := $(BUILD)/bin/chat
+WORKLOAD_BIN := $(BUILD)/bin/workload
 
 TESTS := record_test shard_test config_test client_test handler_test server_test raft_messages_test raft_log_test raft_rules_test raft_election_test raft_replication_test \
-         state_machine_test dedup_test read_test
+         state_machine_test dedup_test read_test op_log_test workload_test
 TEST_BIN := $(addprefix $(BUILD)/tests/,$(TESTS))
 
 .PHONY: all test clean
 
-all: $(SERVER_BIN) $(CHAT_BIN)
+all: $(SERVER_BIN) $(CHAT_BIN) $(WORKLOAD_BIN)
 
 $(SERVER_BIN): src/server/main.cpp $(LIB_OBJ)
 	@mkdir -p $(@D)
@@ -28,12 +29,17 @@ $(CHAT_BIN): src/tools/chat.cpp $(LIB_OBJ)
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $< $(LIB_OBJ) $(LDFLAGS) -o $@
 
+$(WORKLOAD_BIN): src/tools/workload.cpp $(LIB_OBJ)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $< $(LIB_OBJ) $(LDFLAGS) -o $@
+
 test: $(TEST_BIN)
 	@for t in $(TEST_BIN); do echo "== $$t"; $$t 2>/dev/null || exit 1; done
 
 # Starts real server processes.
 $(BUILD)/tests/raft_election_test $(BUILD)/tests/raft_replication_test $(BUILD)/tests/dedup_test \
     $(BUILD)/tests/read_test: $(SERVER_BIN)
+$(BUILD)/tests/workload_test: $(SERVER_BIN) $(WORKLOAD_BIN)
 
 $(BUILD)/tests/%: tests/%.cpp $(LIB_OBJ)
 	@mkdir -p $(@D)
@@ -46,4 +52,4 @@ $(BUILD)/%.o: src/%.cpp
 clean:
 	rm -rf $(BUILD)
 
--include $(LIB_OBJ:.o=.d) $(SERVER_BIN).d $(CHAT_BIN).d
+-include $(LIB_OBJ:.o=.d) $(SERVER_BIN).d $(CHAT_BIN).d $(WORKLOAD_BIN).d
