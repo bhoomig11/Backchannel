@@ -16,6 +16,7 @@ usage() {
     echo "usage: $0 start|stop|status|args <cluster-file>" >&2
     echo "       $0 kill|restart <cluster-file> <id>" >&2
     echo "       $0 backup|restore <cluster-file> <name>" >&2
+    echo "       $0 checksum <cluster-file>" >&2
     exit 2
 }
 
@@ -77,10 +78,11 @@ probe() {
 hosts() { printf '%s\n' "${HOSTS[@]}" | sort -u; }
 
 # A background job's $! must be the server itself, so the launch is its own command, not part of an && chain.
+# The log is appended to, so a restart keeps the lines from before the crash. start clears it.
 launch() {
     local id=$1
     run_on "${HOSTS[$id]}" "mkdir -p '$DATA/server-$id' '$LOGS' && chmod 700 '$DATA' || exit 1
-nohup '$BIN' --me $id --data-dir '$DATA/server-$id' $SERVER_FLAGS$ARGS > '$LOGS/server-$id.log' 2>&1 < /dev/null &
+nohup '$BIN' --me $id --data-dir '$DATA/server-$id' $SERVER_FLAGS$ARGS >> '$LOGS/server-$id.log' 2>&1 < /dev/null &
 echo \$! > '$(pidfile "$id")'"
 }
 
@@ -155,6 +157,7 @@ start_all() {
         fi
     done
     wipe_data
+    for id in "${IDS[@]}"; do rm -f "$LOGS/server-$id.log"; done  # logs/ is on NFS, seen by every host
     if [ -n "$backup" ]; then
         for id in "${IDS[@]}"; do
             run_on "${HOSTS[$id]}" "mkdir -p '$DATA' && chmod 700 '$DATA' &&
@@ -188,6 +191,15 @@ status_all() {
     done
 }
 
+# One line per server: its id, then the CRC and size of its raft.log, or "missing".
+checksum_all() {
+    local id sum
+    for id in "${IDS[@]}"; do
+        sum=$(run_on "${HOSTS[$id]}" "cksum < '$DATA/server-$id/raft.log'" 2>/dev/null) || sum=missing
+        echo "server $id $sum"
+    done
+}
+
 require_name() {
     [ $# -ge 1 ] || usage
     [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "bad backup name: $1" >&2; exit 2; }
@@ -211,6 +223,7 @@ case "$CMD" in
         require_name "${3:-}"
         start_all "$3"
         ;;
+    checksum) checksum_all ;;
     kill)
         require_id "${3:-}"
         alive "$3" || { echo "server $3 is not running" >&2; exit 1; }
