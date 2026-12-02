@@ -453,6 +453,11 @@ void Raft::advance_commit() {
 
 void Raft::step_down(std::uint64_t new_term) {
     save_state(new_term, std::nullopt);
+    // A leader's timer is not running, so its deadline is long past: without a fresh
+    // one, a deposed leader would start an election at once and disrupt the new leader.
+    if (role_ == Role::leader) {
+        reset_election_timer();
+    }
     role_ = Role::follower;
     leader_.reset();
     votes_ = 0;
