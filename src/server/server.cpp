@@ -14,18 +14,12 @@ using store::MessageType;
 using store::Request;
 using store::Response;
 
-Server::Server(Config config, std::uint32_t me, RaftLog log, RaftOptions options)
-    : config_(std::move(config)), me_(me),
-      raft_(config_, me_, std::move(log), mutex_, options,
-            [this](const raft::Entry &entry) { apply(entry); }),
-      handler_(config_, me_, store_) {}
-
-// The only writer of the store: Raft calls it for each committed entry.
-void Server::apply(const raft::Entry &entry) {
-    if (entry.kind == raft::Entry::Kind::append) {
-        store_.append(entry.key, entry.value);
-    }
-}
+// Raft applies each committed entry to state_, which is the only writer of the store.
+Server::Server(Config config, std::uint32_t me, RaftLog log, ServerOptions options)
+    : config_(std::move(config)), me_(me), state_(options.dedup),
+      raft_(config_, me_, std::move(log), mutex_, RaftOptions{options.batch},
+            [this](const raft::Entry &entry) { state_.apply(entry); }),
+      handler_(config_, me_, state_.store()) {}
 
 int Server::run() {
     const ServerInfo &self = config_.servers[me_];
@@ -34,8 +28,8 @@ int Server::run() {
         std::fprintf(stderr, "server %u: cannot listen on port %u\n", me_, self.port);
         return 1;
     }
-    std::fprintf(stderr, "server %u (group %u) listening on port %u\n", me_, self.group,
-                 self.port);
+    std::fprintf(stderr, "server %u (group %u) listening on port %u, dedup %s\n", me_,
+                 self.group, self.port, state_.dedup() ? "on" : "off");
     raft_.start();
 
     while (true) {
@@ -67,7 +61,8 @@ std::optional<std::string> Server::dispatch(const std::string &frame) {
         }
         std::unique_lock<std::mutex> lock(mutex_);
         Response reply = handler_.handle(*request, raft_.leadership());
-        if (request->op == Request::Operation::append && reply.status == Response::Status::ok) {
+        if (request->op == Request::Operation::append && reply.status == Response::Status::ok &&
+            !state_.already_applied(request->client_id, request->seq_no)) {
             raft::Entry entry{0, raft::Entry::Kind::append, request->client_id, request->seq_no,
                               request->key, request->value};
             Raft::Outcome outcome = raft_.replicate(std::move(entry), lock);

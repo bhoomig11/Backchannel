@@ -13,7 +13,7 @@ using namespace backchannel;
 static int usage_error(const std::string &error) {
     std::fprintf(stderr,
                  "error: %s\n"
-                 "usage: server --me ID --data-dir DIR [--batch] --server ID:GROUP:HOST:PORT "
+                 "usage: server --me ID --data-dir DIR [--batch] [--no-dedup] --server ID:GROUP:HOST:PORT "
                  "[--server ...]\n",
                  error.c_str());
     return 2;
@@ -29,12 +29,14 @@ int main(int argc, char **argv) {
         return usage_error("missing --me");
     }
     std::string data_dir;
-    server::RaftOptions options;
+    server::ServerOptions options;
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--data-dir" && i + 1 < args.size()) {
             data_dir = args[i + 1];
         } else if (args[i] == "--batch") {
             options.batch = true;
+        } else if (args[i] == "--no-dedup") {
+            options.dedup = false;
         }
     }
     if (data_dir.empty()) {
