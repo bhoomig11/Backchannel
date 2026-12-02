@@ -11,10 +11,21 @@
 namespace backchannel::server {
 
 using store::MessageType;
+using store::Request;
+using store::Response;
 
-Server::Server(Config config, std::uint32_t me, RaftLog log)
-    : config_(std::move(config)), me_(me), raft_(config_, me_, std::move(log), mutex_),
+Server::Server(Config config, std::uint32_t me, RaftLog log, RaftOptions options)
+    : config_(std::move(config)), me_(me),
+      raft_(config_, me_, std::move(log), mutex_, options,
+            [this](const raft::Entry &entry) { apply(entry); }),
       handler_(config_, me_, store_) {}
+
+// The only writer of the store: Raft calls it for each committed entry.
+void Server::apply(const raft::Entry &entry) {
+    if (entry.kind == raft::Entry::Kind::append) {
+        store_.append(entry.key, entry.value);
+    }
+}
 
 int Server::run() {
     const ServerInfo &self = config_.servers[me_];
@@ -50,12 +61,25 @@ void Server::serve(Socket socket) {
 std::optional<std::string> Server::dispatch(const std::string &frame) {
     std::optional<MessageType> type = store::message_type(frame);
     if (type == MessageType::client_request) {
-        std::optional<store::Request> request = store::unmarshal_request(frame);
+        std::optional<Request> request = store::unmarshal_request(frame);
         if (!request) {
             return std::nullopt;
         }
-        std::lock_guard<std::mutex> lock(mutex_);
-        return store::marshal_response(handler_.handle(*request, raft_.leadership()));
+        std::unique_lock<std::mutex> lock(mutex_);
+        Response reply = handler_.handle(*request, raft_.leadership());
+        if (request->op == Request::Operation::append && reply.status == Response::Status::ok) {
+            raft::Entry entry{0, raft::Entry::Kind::append, request->client_id, request->seq_no,
+                              request->key, request->value};
+            Raft::Outcome outcome = raft_.replicate(std::move(entry), lock);
+            if (outcome == Raft::Outcome::timed_out) {
+                return std::nullopt;  // unknown: the client retries with the same seq
+            }
+            if (outcome == Raft::Outcome::not_leader) {
+                reply.status = Response::Status::not_leader;
+                reply.hint = raft_.leadership().hint;
+            }
+        }
+        return store::marshal_response(reply);
     }
     if (type == MessageType::request_vote) {
         std::optional<raft::RequestVote> request = raft::unmarshal_request_vote(frame);

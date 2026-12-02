@@ -48,9 +48,12 @@ int main() {
     assert(r.status == Status::not_found && r.client_id == 7 && r.seq_no == 1);
     assert(r.server_id == 0 && r.group_id == 0 && !r.hint);
 
+    // An accepted append is ok, but only the applier writes the store.
     r = leader.handle({7, 2, Request::Operation::append, k0, "ab"}, leads);
     assert(r.status == Status::ok && r.value.empty());
-    leader.handle({7, 3, Request::Operation::append, k0, "cd"}, leads);
+    assert(!store0.get(k0));
+    store0.append(k0, "ab");
+    store0.append(k0, "cd");
     r = leader.handle({7, 4, Request::Operation::get, k0, ""}, leads);
     assert(r.status == Status::ok && r.value == "abcd");
 
@@ -74,7 +77,7 @@ int main() {
     Handler big_leader(config, 0, big);
     std::string chunk(256, 'y');
     for (std::uint32_t n = 0; n * 256 <= store::MAX_FRAME; ++n) {
-        big_leader.handle({7, 100 + n, Request::Operation::append, k0, chunk}, leads);
+        big.append(k0, chunk);
     }
     r = big_leader.handle({7, 99, Request::Operation::get, k0, ""}, leads);
     assert(r.status == Status::history_too_large && r.value.empty());

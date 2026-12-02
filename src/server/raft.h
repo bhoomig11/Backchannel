@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -24,13 +25,29 @@ struct Leadership {
     std::optional<std::uint32_t> hint;  // the current term's leader, if known
 };
 
+struct RaftOptions {
+    // Off: one entry per AppendEntries and one fsync per client entry.
+    // On: up to 1 MB per AppendEntries, and waiting client entries share one fsync.
+    bool batch = false;
+};
+
 // One Raft replica. Except for start(), the caller must hold the mutex.
 class Raft {
   public:
-    Raft(const Config &config, std::uint32_t me, RaftLog log, std::mutex &mutex);
+    using Apply = std::function<void(const raft::Entry &)>;
+    enum class Outcome { committed, not_leader, timed_out };
 
-    // Launches the ticker and one thread per peer. Call once.
+    // apply runs under the mutex for each committed entry, in log order.
+    Raft(const Config &config, std::uint32_t me, RaftLog log, std::mutex &mutex,
+         RaftOptions options, Apply apply);
+
+    // Launches the ticker, the applier, the flusher (batch only) and one thread per peer.
+    // Call once.
     void start();
+
+    // Adds the entry to the log and waits up to 900 ms for it to be applied.
+    // Releases the lock while it waits.
+    Outcome replicate(raft::Entry entry, std::unique_lock<std::mutex> &lock);
 
     raft::VoteReply on_request_vote(const raft::RequestVote &request);
     raft::AppendReply on_append_entries(const raft::AppendEntries &request);
@@ -44,6 +61,7 @@ class Raft {
     std::uint64_t term() const { return log_.term(); }
     std::optional<std::uint32_t> voted_for() const { return log_.voted_for(); }
     std::uint64_t commit_index() const { return commit_index_; }
+    std::uint64_t last_applied() const { return last_applied_; }
     const RaftLog &log() const { return log_; }
 
   private:
@@ -65,6 +83,8 @@ class Raft {
     static constexpr std::chrono::milliseconds kTick{10};
     static constexpr int kElectionMinMs = 250;
     static constexpr int kElectionMaxMs = 500;
+    static constexpr std::chrono::milliseconds kCommitWait{900};
+    static constexpr std::size_t kBatchBytes = 1 << 20;
 
     const Config &config_;
     std::uint32_t me_;
@@ -72,18 +92,27 @@ class Raft {
     std::size_t majority_;
     RaftLog log_;
     std::mutex &mutex_;
-    std::condition_variable peers_cv_;
+    RaftOptions options_;
+    Apply apply_;
+    std::condition_variable peers_cv_;    // new entries, or a role change
+    std::condition_variable commit_cv_;   // commit_index_ advanced
+    std::condition_variable applied_cv_;  // last_applied_ advanced, or the term changed
+    std::condition_variable flush_cv_;    // pending_ is not empty
     std::vector<Peer> peers_;  // never resized: peer threads hold references
     Role role_ = Role::follower;
     std::optional<std::uint32_t> leader_;  // the current term's leader, if known
     std::size_t votes_ = 0;
     std::uint64_t commit_index_ = 0;
+    std::uint64_t last_applied_ = 0;
+    std::vector<raft::Entry> pending_;  // batch only: proposed, not yet in the log
     Clock::time_point election_deadline_;
     std::mt19937 rng_;
     std::tuple<std::uint64_t, Role, std::optional<std::uint32_t>> last_noted_{0, Role::follower,
                                                                              std::nullopt};
 
     void ticker_loop();
+    void applier_loop();
+    void flusher_loop();
     void peer_loop(Peer &peer);
     // Sends one request and reads its reply. nullopt on failure, and the connection is closed.
     static std::optional<std::string> call(const Connector &connector,
@@ -91,7 +120,9 @@ class Raft {
                                            const ServerInfo &peer,
                                            const std::string &request);
     void handle_vote_reply(Peer &peer, std::uint64_t sent_term, const raft::VoteReply &reply);
-    void handle_append_reply(std::uint64_t sent_term, const raft::AppendReply &reply);
+    void handle_append_reply(Peer &peer, std::uint64_t sent_term, const raft::AppendReply &reply);
+    void advance_commit();
+    std::uint64_t propose(raft::Entry entry);  // returns the entry's index
 
     void step_down(std::uint64_t term);  // adopts a higher term as a follower
     void become_follower(std::uint32_t leader);

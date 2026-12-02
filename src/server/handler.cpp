@@ -32,9 +32,7 @@ Response Handler::handle(const Request &request, const Leadership &leadership) {
     }
 
     if (request.op == Request::Operation::append) {
-        // Step 3 only: applied on the leader alone. Step 4 replicates it first.
-        store_.append(request.key, request.value);
-        return reply;
+        return reply;  // ok means accepted: the caller replicates it
     }
 
     std::optional<std::string> history = store_.get(request.key);
