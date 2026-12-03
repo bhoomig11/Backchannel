@@ -54,7 +54,7 @@ class RunError(Exception):
 
 
 Variant = collections.namedtuple('Variant', 'name flags messages timeline')
-Experiment = collections.namedtuple('Experiment', 'channels duration log_reads variants')
+Experiment = collections.namedtuple('Experiment', 'channels duration log_reads readers variants')
 
 
 def wall_us():
@@ -225,22 +225,26 @@ def crashes_and_partitions(run):
 # the network for the whole run and survives each restart, as a real lossy network would.
 LOSSY = ['--reply-loss', '0.2']
 
+# Experiment 4: clients that only Get stay on a partitioned old leader, as an Append would
+# time out there and move the client to the new leader. Without them no stale read can occur.
+READERS = 2
+
 # Experiment 2 builds its log of N entries with the pre-fill: N / 100 messages on each of
 # 100 channels, so each Get stays near 85 KB even for 10^5 entries.
 EXPERIMENTS = {
-    'exp1': Experiment(10, 30, False, [
+    'exp1': Experiment(10, 30, False, 0, [
         Variant('leader-crash', [], 100, leader_crash),
         Variant('follower-crash', [], 100, follower_crash),
         Variant('partition', [], 100, leader_partition),
     ]),
-    'exp2': Experiment(100, 45, False, [
+    'exp2': Experiment(100, 45, False, 0, [
         Variant('log-{}'.format(n), [], n // 100, crash_recovery) for n in (1000, 10000, 100000)
     ]),
-    'exp3': Experiment(10, 60, False, [
+    'exp3': Experiment(10, 60, False, 0, [
         Variant('dedup', LOSSY, 100, leader_crashes),
         Variant('no-dedup', LOSSY + ['--no-dedup'], 100, leader_crashes),
     ]),
-    'exp4': Experiment(3, 60, True, [
+    'exp4': Experiment(3, 60, True, READERS, [
         Variant('safe', [], 100, crashes_and_partitions),
         Variant('unsafe-reads', ['--unsafe-reads'], 100, crashes_and_partitions),
     ]),
@@ -324,7 +328,7 @@ def do_run(name, exp, variant, number, cluster, batch, folder):
         'cluster': os.path.relpath(cluster.path, REPO), 'server_flags': flags,
         'clients': CLIENTS, 'rate': RATE, 'mix': 'update', 'channels': exp.channels,
         'prefill_messages': variant.messages, 'duration_s': exp.duration,
-        'log_reads': exp.log_reads, 'driver_host': socket.gethostname(),
+        'log_reads': exp.log_reads, 'readers': exp.readers, 'driver_host': socket.gethostname(),
         'version': git_version(), 'start_us': wall_us(), 'status': 'interrupted',
     }
     workload = None
@@ -333,7 +337,7 @@ def do_run(name, exp, variant, number, cluster, batch, folder):
         run.leader()
         argv = [WORKLOAD] + cluster.args + [
             'run', '--clients', str(CLIENTS), '--mix', 'update', '--channels', str(exp.channels),
-            '--duration', str(exp.duration), '--rate', str(RATE),
+            '--duration', str(exp.duration), '--rate', str(RATE), '--readers', str(exp.readers),
             '--log', os.path.join(scratch, 'workload.log')]
         if exp.log_reads:
             argv.append('--log-reads')
