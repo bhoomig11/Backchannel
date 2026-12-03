@@ -20,6 +20,7 @@ struct ServerOptions {
     bool batch = false;  // see RaftOptions
     bool dedup = true;   // off only for the Experiment 3 control run
     bool unsafe_reads = false;  // see RaftOptions; only for the Experiment 4 control run
+    std::uint32_t reply_loss_ppm = 0;  // a lossy network for the server's whole life (Experiment 3)
 };
 
 // One replica: listens on its port and serves each connection on its own thread.

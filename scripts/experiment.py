@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Runs Experiments 1-4 on a cluster and keeps the files of each run.
+
+  scripts/experiment.py exp1|exp2|exp3|exp4 --cluster FILE [--runs 5] [--only VARIANT]
+                        [--batch] [--overwrite]
+
+A run starts the cluster from a backup with pre-filled channels, runs the workload while
+the experiment's timeline injects faults, heals, takes a final read and stops the cluster.
+Its files go to results/<exp>[-batch]/<variant>/run-<n>/:
+
+  run.json         parameters and outcome
+  events.log       one line per fault step: <wall_us> <action> begin|end [key=value ...]
+  workload.log.gz  one line per operation (src/client/op_log.h); workload.out, its summary
+  final.log        the final read of every channel
+  checksums.txt    each server's raft.log checksum after the final read
+  driver.log       every command the driver ran, and its output
+  server-<id>.log  each server's log
+
+Run it on a client machine, not on a server's machine: the workload and the fault times
+then share one clock. It stops any servers of the cluster file that are running.
+Python 3.6, standard library only.
+"""
+
+import argparse
+import collections
+import gzip
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CLUSTER_SH = os.path.join(REPO, 'scripts', 'cluster.sh')
+WORKLOAD = os.path.join(REPO, 'build', 'bin', 'workload')
+FAULT = os.path.join(REPO, 'build', 'bin', 'fault')
+RESULTS = os.path.join(REPO, 'results')
+SERVER_LOGS = os.path.join(REPO, 'logs')
+# The local disk of the client machine. The workload logs every operation, and a slow
+# NFS write would stall its threads and distort the latencies.
+SCRATCH = os.path.join('/tmp', os.environ.get('USER', 'backchannel'), 'backchannel-run')
+
+CLIENTS = 10
+RATE = 20               # operations per second, per client
+LEADER_WAIT_S = 10
+IDENTICAL_WAIT_S = 10
+CATCH_UP_S = 1          # after the heal, before the final read
+
+
+class RunError(Exception):
+    pass
+
+
+Variant = collections.namedtuple('Variant', 'name flags messages timeline')
+Experiment = collections.namedtuple('Experiment', 'channels duration log_reads variants')
+
+
+def wall_us():
+    return int(time.time() * 1000000)
+
+
+class Cluster:
+    def __init__(self, path):
+        self.path = path
+        self.name = re.sub(r'[^A-Za-z0-9_-]', '_', os.path.splitext(os.path.basename(path))[0])
+        self.groups = collections.defaultdict(list)
+        with open(path) as f:
+            for line in f:
+                line = line.split('#')[0].strip()
+                if line:
+                    server_id, group = line.split(':')[:2]
+                    self.groups[int(group)].append(int(server_id))
+        self.args = subprocess.check_output([CLUSTER_SH, 'args', path],
+                                            universal_newlines=True).split()
+
+
+class Run:
+    """One run: the commands it sends, the faults it injects, and their times."""
+
+    def __init__(self, cluster, folder, flags):
+        self.cluster = cluster
+        self.folder = folder
+        self.group = cluster.groups[0]
+        self.down = set()
+        self.start = time.time()  # reset when the workload starts; the timeline counts from it
+        self.env = dict(os.environ, SERVER_FLAGS=' '.join(flags))
+        self.plain_env = dict(os.environ, SERVER_FLAGS='')
+        self.events = open(os.path.join(folder, 'events.log'), 'w')
+        self.log = open(os.path.join(folder, 'driver.log'), 'w')
+
+    def close(self):
+        self.events.close()
+        self.log.close()
+
+    def command(self, argv, check=True, env=None):
+        self.log.write('$ ' + ' '.join(argv) + '\n')
+        self.log.flush()
+        result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                universal_newlines=True, env=env or self.env)
+        self.log.write(result.stdout)
+        self.log.flush()
+        if check and result.returncode != 0:
+            raise RunError('{} {} exited with {}'.format(os.path.basename(argv[0]), argv[1],
+                                                        result.returncode))
+        return result
+
+    def cluster_sh(self, action, *args, check=True, env=None):
+        return self.command([CLUSTER_SH, action, self.cluster.path] + list(args), check, env)
+
+    def fault(self, *args, check=True):
+        return self.command([FAULT] + self.cluster.args + list(args), check)
+
+    def workload(self, *args, check=True, env=None):
+        return self.command([WORKLOAD] + self.cluster.args + list(args), check, env)
+
+    def event(self, action, phase, **fields):
+        extra = ''.join(' {}={}'.format(k, v) for k, v in sorted(fields.items()))
+        self.events.write('{} {} {}{}\n'.format(wall_us(), action, phase, extra))
+        self.events.flush()
+
+    def wait_until(self, offset_s):
+        time.sleep(max(0.0, self.start + offset_s - time.time()))
+
+    def leader(self):
+        deadline = time.time() + LEADER_WAIT_S
+        while time.time() < deadline:
+            result = self.fault('leader', '0', check=False)
+            if result.returncode == 0:
+                return int(result.stdout.split()[0])
+            time.sleep(0.1)
+        raise RunError('no leader after {} s'.format(LEADER_WAIT_S))
+
+    def follower(self):
+        leader = self.leader()
+        return min(s for s in self.group if s != leader and s not in self.down)
+
+    def kill(self, server, role):
+        self.event('kill', 'begin', server=server, role=role)
+        self.cluster_sh('kill', str(server))
+        self.down.add(server)
+        self.event('kill', 'end', server=server)
+
+    def restart(self, server):
+        self.event('restart', 'begin', server=server)
+        self.cluster_sh('restart', str(server))
+        self.down.discard(server)
+        self.event('restart', 'end', server=server)
+
+    def partition(self, server):
+        others = ','.join(str(s) for s in self.group if s != server)
+        self.event('partition', 'begin', server=server, blocked=others)
+        self.fault('set', str(server), '--block', others)
+        self.event('partition', 'end', server=server)
+
+    def heal(self):
+        self.event('heal', 'begin')
+        self.fault('heal', 'all')
+        self.event('heal', 'end')
+
+
+# Timelines. Each runs while the workload runs, with times in seconds from its start.
+
+def leader_crash(run):
+    run.wait_until(10)
+    run.kill(run.leader(), 'leader')
+
+
+def follower_crash(run):
+    run.wait_until(10)
+    run.kill(run.follower(), 'follower')
+
+
+def leader_partition(run):
+    run.wait_until(10)
+    leader = run.leader()
+    run.partition(leader)
+    run.wait_until(20)
+    run.heal()
+
+
+def crash_recovery(run):
+    run.wait_until(5)
+    follower = run.follower()
+    run.kill(follower, 'follower')
+    run.wait_until(10)
+    run.restart(follower)
+    run.wait_until(25)
+    for server in run.group:
+        run.kill(server, 'group')
+    run.wait_until(30)
+    for server in run.group:
+        run.restart(server)
+
+
+def leader_crashes(run):
+    for t in (10, 20, 30, 40, 50):
+        run.wait_until(t)
+        leader = run.leader()
+        run.kill(leader, 'leader')
+        run.wait_until(t + 5)
+        run.restart(leader)
+
+
+def crashes_and_partitions(run):
+    for i, t in enumerate((10, 20, 30, 40, 50)):
+        run.wait_until(t)
+        leader = run.leader()
+        if i % 2 == 0:
+            run.kill(leader, 'leader')
+            run.wait_until(t + 5)
+            run.restart(leader)
+        else:
+            run.partition(leader)
+            run.wait_until(t + 5)
+            run.heal()
+
+
+# Experiment 3 drops 20% of client replies with a server flag, so the loss is a property of
+# the network for the whole run and survives each restart, as a real lossy network would.
+LOSSY = ['--reply-loss', '0.2']
+
+# Experiment 2 builds its log of N entries with the pre-fill: N / 100 messages on each of
+# 100 channels, so each Get stays near 85 KB even for 10^5 entries.
+EXPERIMENTS = {
+    'exp1': Experiment(10, 30, False, [
+        Variant('leader-crash', [], 100, leader_crash),
+        Variant('follower-crash', [], 100, follower_crash),
+        Variant('partition', [], 100, leader_partition),
+    ]),
+    'exp2': Experiment(100, 45, False, [
+        Variant('log-{}'.format(n), [], n // 100, crash_recovery) for n in (1000, 10000, 100000)
+    ]),
+    'exp3': Experiment(10, 60, False, [
+        Variant('dedup', LOSSY, 100, leader_crashes),
+        Variant('no-dedup', LOSSY + ['--no-dedup'], 100, leader_crashes),
+    ]),
+    'exp4': Experiment(3, 60, True, [
+        Variant('safe', [], 100, crashes_and_partitions),
+        Variant('unsafe-reads', ['--unsafe-reads'], 100, crashes_and_partitions),
+    ]),
+}
+
+
+def start_from_backup(run, channels, messages):
+    """Restores the pre-filled backup, building it first if it is missing or broken."""
+    name = '{}-c{}-m{}'.format(run.cluster.name, channels, messages)
+    run.cluster_sh('stop')
+    if run.cluster_sh('restore', name, check=False).returncode == 0:
+        return
+    print('  building backup {}: {} messages on each of {} channels'.format(
+        name, messages, channels), flush=True)
+    # Without the run's flags: a --no-dedup pre-fill could store a retried message twice.
+    run.cluster_sh('stop', env=run.plain_env)
+    run.cluster_sh('start', env=run.plain_env)
+    run.leader()
+    run.workload('prefill', '--clients', str(CLIENTS), '--channels', str(channels),
+                 '--messages', str(messages), '--log', os.path.join(SCRATCH, 'prefill.log'),
+                 env=run.plain_env)
+    run.cluster_sh('backup', name)
+    run.cluster_sh('restore', name)
+
+
+def finish(run, channels):
+    """Ends the faults, reads every channel, and reports whether all logs are identical."""
+    for server in sorted(run.down):
+        run.restart(server)
+    run.heal()
+    run.leader()
+    time.sleep(CATCH_UP_S)
+    run.workload('final-read', '--clients', '4', '--channels', str(channels), '--log',
+                 os.path.join(run.folder, 'final.log'))
+    deadline = time.time() + IDENTICAL_WAIT_S
+    while True:
+        out = run.cluster_sh('checksum').stdout
+        sums = [line.split(None, 2)[2] for line in out.splitlines() if line.startswith('server ')]
+        identical = len(set(sums)) == 1 and 'missing' not in sums
+        if identical or time.time() > deadline:
+            with open(os.path.join(run.folder, 'checksums.txt'), 'w') as f:
+                f.write(out)
+            return identical
+        time.sleep(0.5)
+
+
+def collect(run, folder):
+    """Moves the run's files from the local disk to the results folder."""
+    for servers in run.cluster.groups.values():
+        for server in servers:
+            log = os.path.join(SERVER_LOGS, 'server-{}.log'.format(server))
+            if os.path.exists(log):
+                shutil.copy(log, run.folder)
+    log = os.path.join(run.folder, 'workload.log')
+    if os.path.exists(log):
+        with open(log, 'rb') as src, gzip.open(log + '.gz', 'wb', compresslevel=1) as dst:
+            shutil.copyfileobj(src, dst)
+        os.remove(log)
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(os.path.dirname(folder), exist_ok=True)
+    shutil.move(run.folder, folder)
+
+
+def do_run(name, exp, variant, number, cluster, batch, folder):
+    scratch = os.path.join(SCRATCH, 'run')
+    shutil.rmtree(scratch, ignore_errors=True)
+    os.makedirs(scratch)
+    flags = variant.flags + (['--batch'] if batch else [])
+    run = Run(cluster, scratch, flags)
+    info = {
+        'experiment': name, 'variant': variant.name, 'run': number,
+        'cluster': os.path.relpath(cluster.path, REPO), 'server_flags': flags,
+        'clients': CLIENTS, 'rate': RATE, 'mix': 'update', 'channels': exp.channels,
+        'prefill_messages': variant.messages, 'duration_s': exp.duration,
+        'log_reads': exp.log_reads, 'driver_host': socket.gethostname(),
+        'version': git_version(), 'start_us': wall_us(), 'status': 'interrupted',
+    }
+    workload = None
+    try:
+        start_from_backup(run, exp.channels, variant.messages)
+        run.leader()
+        argv = [WORKLOAD] + cluster.args + [
+            'run', '--clients', str(CLIENTS), '--mix', 'update', '--channels', str(exp.channels),
+            '--duration', str(exp.duration), '--rate', str(RATE),
+            '--log', os.path.join(scratch, 'workload.log')]
+        if exp.log_reads:
+            argv.append('--log-reads')
+        with open(os.path.join(scratch, 'workload.out'), 'w') as out:
+            run.event('workload', 'begin')
+            workload = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT)
+            run.start = time.time()
+            variant.timeline(run)
+            if workload.wait() != 0:
+                raise RunError('workload exited with {}'.format(workload.returncode))
+            run.event('workload', 'end')
+        info['identical_logs'] = finish(run, exp.channels)
+        info['status'] = 'ok'
+    except RunError as error:
+        info['status'] = 'failed: {}'.format(error)
+    finally:
+        if workload and workload.poll() is None:
+            workload.kill()
+            workload.wait()
+        run.cluster_sh('stop', check=False)
+        run.close()
+        info['end_us'] = wall_us()
+        with open(os.path.join(scratch, 'run.json'), 'w') as f:
+            json.dump(info, f, indent=2)
+        collect(run, folder)
+    return info
+
+
+def git_version():
+    def git(*args):
+        return subprocess.run(['git', '-C', REPO] + list(args), stdout=subprocess.PIPE,
+                              universal_newlines=True).stdout.strip()
+    dirty = git('status', '--porcelain', '--untracked-files=no')
+    return git('rev-parse', '--short', 'HEAD') + ('-dirty' if dirty else '')
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Run Experiments 1-4 (plan-report.typ).')
+    parser.add_argument('experiment', choices=sorted(EXPERIMENTS))
+    parser.add_argument('--cluster', required=True, help='a cluster file with one group')
+    parser.add_argument('--runs', type=int, default=5)
+    parser.add_argument('--only', help='run only this variant')
+    parser.add_argument('--batch', action='store_true', help='servers batch (Experiment 6)')
+    parser.add_argument('--overwrite', action='store_true', help='replace existing runs')
+    args = parser.parse_args()
+
+    for binary in (WORKLOAD, FAULT, os.path.join(REPO, 'build', 'bin', 'server')):
+        if not os.access(binary, os.X_OK):
+            sys.exit('{} not found; run make'.format(binary))
+    cluster = Cluster(args.cluster)
+    if len(cluster.groups) != 1 or 0 not in cluster.groups:
+        sys.exit('Experiments 1-4 use one group: use a cluster file with group 0 only')
+    exp = EXPERIMENTS[args.experiment]
+    variants = [v for v in exp.variants if args.only in (None, v.name)]
+    if not variants:
+        sys.exit('no variant {}; choose from {}'.format(
+            args.only, ', '.join(v.name for v in exp.variants)))
+
+    base = os.path.join(RESULTS, args.experiment + ('-batch' if args.batch else ''))
+    plan = [(v, n, os.path.join(base, v.name, 'run-{}'.format(n)))
+            for v in variants for n in range(1, args.runs + 1)]
+    existing = [folder for _, _, folder in plan if os.path.exists(folder)]
+    if existing and not args.overwrite:
+        sys.exit('{} runs exist already, for example {}; use --overwrite to replace them'.format(
+            len(existing), os.path.relpath(existing[0], REPO)))
+
+    failed = 0
+    for variant, number, folder in plan:
+        print('{} {} run {}/{} ...'.format(args.experiment, variant.name, number, args.runs),
+              flush=True)
+        info = do_run(args.experiment, exp, variant, number, cluster, args.batch, folder)
+        seconds = (info['end_us'] - info['start_us']) / 1e6
+        print('  {} in {:.0f} s; identical logs: {}; {}'.format(
+            info['status'], seconds, info.get('identical_logs', '-'),
+            os.path.relpath(folder, REPO)), flush=True)
+        failed += info['status'] != 'ok'
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == '__main__':
+    main()
