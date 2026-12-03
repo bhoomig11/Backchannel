@@ -38,7 +38,6 @@ CLUSTER_SH = os.path.join(REPO, 'scripts', 'cluster.sh')
 WORKLOAD = os.path.join(REPO, 'build', 'bin', 'workload')
 FAULT = os.path.join(REPO, 'build', 'bin', 'fault')
 RESULTS = os.path.join(REPO, 'results')
-SERVER_LOGS = os.path.join(REPO, 'logs')
 # The local disk of the client machine. The workload logs every operation, and a slow
 # NFS write would stall its threads and distort the latencies.
 SCRATCH = os.path.join('/tmp', os.environ.get('USER', 'backchannel'), 'backchannel-run')
@@ -95,12 +94,16 @@ class Run:
         self.events.close()
         self.log.close()
 
-    def command(self, argv, check=True, env=None):
+    def command(self, argv, check=True, env=None, stdout=None):
+        """Runs argv and logs it. Its output goes to driver.log, or to stdout if given."""
         self.log.write('$ ' + ' '.join(argv) + '\n')
         self.log.flush()
-        result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                universal_newlines=True, env=env or self.env)
-        self.log.write(result.stdout)
+        if stdout:
+            result = subprocess.run(argv, stdout=stdout, stderr=self.log, env=env or self.env)
+        else:
+            result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    universal_newlines=True, env=env or self.env)
+            self.log.write(result.stdout)
         self.log.flush()
         if check and result.returncode != 0:
             raise RunError('{} {} exited with {}'.format(os.path.basename(argv[0]), argv[1],
@@ -284,13 +287,22 @@ def finish(run, channels):
         time.sleep(0.5)
 
 
+def fetch_server_logs(run):
+    """Copies each server's log into the run folder. Returns the servers with no log."""
+    missing = []
+    for server in sorted(s for servers in run.cluster.groups.values() for s in servers):
+        path = os.path.join(run.folder, 'server-{}.log'.format(server))
+        with open(path, 'w') as out:
+            result = run.command([CLUSTER_SH, 'log', run.cluster.path, str(server)],
+                                 check=False, stdout=out)
+        if result.returncode != 0 or os.path.getsize(path) == 0:
+            os.remove(path)
+            missing.append(server)
+    return missing
+
+
 def collect(run, folder):
     """Moves the run's files from the local disk to the results folder."""
-    for servers in run.cluster.groups.values():
-        for server in servers:
-            log = os.path.join(SERVER_LOGS, 'server-{}.log'.format(server))
-            if os.path.exists(log):
-                shutil.copy(log, run.folder)
     log = os.path.join(run.folder, 'workload.log')
     if os.path.exists(log):
         with open(log, 'rb') as src, gzip.open(log + '.gz', 'wb', compresslevel=1) as dst:
@@ -342,6 +354,10 @@ def do_run(name, exp, variant, number, cluster, batch, folder):
             workload.kill()
             workload.wait()
         run.cluster_sh('stop', check=False)
+        missing = fetch_server_logs(run)
+        if missing and info['status'] == 'ok':
+            info['status'] = 'failed: no log for server {}'.format(
+                ', '.join(str(s) for s in missing))
         run.close()
         info['end_us'] = wall_us()
         with open(os.path.join(scratch, 'run.json'), 'w') as f:
