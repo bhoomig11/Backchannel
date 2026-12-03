@@ -14,7 +14,7 @@ STOP_TIMEOUT=2
 
 usage() {
     echo "usage: $0 start|stop|status|args <cluster-file>" >&2
-    echo "       $0 kill|restart <cluster-file> <id>" >&2
+    echo "       $0 kill|restart|log <cluster-file> <id>" >&2
     echo "       $0 backup|restore <cluster-file> <name>" >&2
     echo "       $0 checksum <cluster-file>" >&2
     exit 2
@@ -237,6 +237,11 @@ case "$CMD" in
             exit 1
         fi
         launch "$3" && wait_ready "$3" || exit 1
+        ;;
+    log)
+        # Read on the server's own host: another host's NFS cache can still hide a new file.
+        require_id "${3:-}"
+        run_on "${HOSTS[$3]}" "cat '$LOGS/server-$3.log'"
         ;;
     *) usage ;;
 esac
