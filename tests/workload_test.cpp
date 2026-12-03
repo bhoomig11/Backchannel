@@ -93,11 +93,24 @@ int main() {
     }
     std::puts("3. read mix without --log-reads: lengths only: ok");
 
-    // 4. Bad arguments are rejected.
+    // 4. --readers: the first N clients only Get, the others keep the mix.
+    assert(run("run --clients 3 --readers 2 --mix update --channels 5 --duration 1 --rate 100 "
+               "--log " + dir + "/run3.log") == 0);
+    std::set<std::uint64_t> clients, writers;
+    for (const OpRecord &op : read_log(dir + "/run3.log")) {
+        clients.insert(op.client_id);
+        if (op.kind == OpRecord::Kind::append) writers.insert(op.client_id);
+    }
+    assert(clients.size() == 3 && writers.size() == 1);
+    std::puts("4. --readers 2 of 3 clients: 2 clients only Get: ok");
+
+    // 5. Bad arguments are rejected.
     assert(run("run --clients 0 --log " + dir + "/x.log 2>/dev/null") != 0);
     assert(run("run --mix sideways --log " + dir + "/x.log 2>/dev/null") != 0);
     assert(run("run --clients 1 2>/dev/null") != 0);
-    std::puts("4. bad arguments rejected: ok");
+    assert(run("run --clients 2 --readers 3 --log " + dir + "/x.log 2>/dev/null") != 0);
+    assert(run("run --clients 2 --readers -1 --log " + dir + "/x.log 2>/dev/null") != 0);
+    std::puts("5. bad arguments rejected: ok");
 
     std::string cleanup = "rm -rf '" + dir + "'";
     assert(std::system(cleanup.c_str()) == 0);

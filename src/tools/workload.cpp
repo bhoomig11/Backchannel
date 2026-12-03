@@ -27,6 +27,7 @@ struct Options {
     int channels = 1000;
     double duration_s = 60;
     double rate = 0;            // per client, operations per second; 0 = no limit
+    int readers = 0;            // run: the first N clients only Get
     bool log_reads = false;
     int size = 64;              // message text bytes
     int messages = 100;         // prefill: messages per channel
@@ -38,7 +39,8 @@ int usage_error(const std::string &error) {
                  "error: %s\n"
                  "usage: workload --server ID:GROUP:HOST:PORT [--server ...] COMMAND OPTIONS\n"
                  "  run         --clients N --mix update|read --channels N --duration S\n"
-                 "              [--rate OPS_PER_CLIENT] [--log-reads] [--size BYTES] --log FILE\n"
+                 "              [--rate OPS_PER_CLIENT] [--readers N] [--log-reads]\n"
+                 "              [--size BYTES] --log FILE\n"
                  "  prefill     --clients N --channels N --messages M [--size BYTES] --log FILE\n"
                  "  final-read  --clients N --channels N --log FILE\n",
                  error.c_str());
@@ -181,7 +183,7 @@ void run_client(const Config &config, int thread, const Options &options, LogFil
     Client client(config);
     std::mt19937_64 rng(std::random_device{}() ^ client.client_id());
     std::uniform_int_distribution<int> pick_channel(0, options.channels - 1);
-    std::bernoulli_distribution pick_get(options.get_fraction);
+    std::bernoulli_distribution pick_get(thread < options.readers ? 1.0 : options.get_fraction);
     Clock::time_point deadline =
         Clock::now() + std::chrono::duration_cast<Clock::duration>(
                            std::chrono::duration<double>(options.duration_s));
@@ -287,6 +289,8 @@ bool parse_options(const std::vector<std::string> &args, Options &options, std::
             options.channels = std::atoi(value.c_str());
         } else if (flag == "--duration") {
             options.duration_s = std::atof(value.c_str());
+        } else if (flag == "--readers") {
+            options.readers = std::atoi(value.c_str());
         } else if (flag == "--rate") {
             options.rate = std::atof(value.c_str());
         } else if (flag == "--size") {
@@ -310,6 +314,8 @@ bool parse_options(const std::vector<std::string> &args, Options &options, std::
     } else if (options.clients < 1 || options.channels < 1 || options.messages < 0 ||
                options.duration_s <= 0 || options.rate < 0) {
         error = "--clients and --channels must be at least 1, --duration and --rate positive";
+    } else if (options.readers < 0 || options.readers > options.clients) {
+        error = "--readers must be 0 to --clients";
     } else if (options.size < 1 || options.size > 200) {
         error = "--size must be 1 to 200 bytes, so a record fits in 256";
     } else if (options.log_path.empty()) {
