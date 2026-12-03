@@ -41,6 +41,7 @@ $(FAULT_BIN): src/tools/fault.cpp $(LIB_OBJ)
 
 test: $(TEST_BIN)
 	@for t in $(TEST_BIN); do echo "== $$t"; $$t 2>/dev/null || exit 1; done
+	@echo "== scripts/analyze_test.py"; python3 -B scripts/analyze_test.py
 
 # Starts real server processes.
 $(BUILD)/tests/raft_election_test $(BUILD)/tests/raft_replication_test $(BUILD)/tests/dedup_test \
