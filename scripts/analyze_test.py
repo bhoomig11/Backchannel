@@ -125,5 +125,101 @@ class CheckerTest(unittest.TestCase):
         self.assertEqual(checks(appends + reads, [get([P1, P2, A2, A1], 100, 101)]), [])
 
 
+
+def event(time, action, phase, **fields):
+    return analyze.Event(time, action, phase, {k: str(v) for k, v in fields.items()})
+
+
+class MetricsTest(unittest.TestCase):
+    EVENTS = [event(0, 'workload', 'begin'),
+              event(5, 'kill', 'begin', role='follower', server=1), event(6, 'kill', 'end'),
+              event(10, 'restart', 'begin', server=1), event(11, 'restart', 'end'),
+              event(25, 'kill', 'begin', role='group', server=0), event(26, 'kill', 'end'),
+              event(26, 'kill', 'begin', role='group', server=1), event(27, 'kill', 'end'),
+              event(30, 'restart', 'begin', server=0), event(31, 'restart', 'end'),
+              event(45, 'workload', 'end')]
+
+    def test_fault_spans(self):
+        self.assertEqual(analyze.fault_spans(self.EVENTS, 'kill'), [(5, 6), (25, 27)])
+        self.assertEqual(analyze.fault_spans(self.EVENTS, 'kill', 'follower'), [(5, 6)])
+        self.assertEqual(analyze.fault_spans(self.EVENTS, 'kill', 'group'), [(25, 27)])
+        self.assertEqual(analyze.fault_spans(self.EVENTS, 'partition'), [])
+
+    def test_largest_gap_overlaps_the_fault(self):
+        ends = [0, 1000000, 1100000, 3000000, 3050000, 9000000]
+        self.assertEqual(analyze.largest_gap(ends, (1050000, 1060000)), 0.1)
+        self.assertEqual(analyze.largest_gap(ends, (1200000, 1300000)), 1.9)
+        self.assertEqual(analyze.largest_gap(ends, (1050000, 1200000)), 1.9)
+        self.assertEqual(analyze.largest_gap(ends, (3010000, 3020000)), 0.05)
+        self.assertIsNone(analyze.largest_gap(ends, (9500000, 9600000)))
+
+    def test_percentile(self):
+        self.assertEqual(analyze.percentile(list(range(1, 101)), 0.50), 50)
+        self.assertEqual(analyze.percentile(list(range(1, 101)), 0.99), 99)
+        self.assertEqual(analyze.percentile([7], 0.99), 7)
+        self.assertIsNone(analyze.percentile([], 0.5))
+
+    def test_this_run_drops_older_lines_and_the_stop(self):
+        lines = [(1.0, 'opening the log in /d'), (1.1, 'started, term 0, log 0 entries'),
+                 (50.0, 'opening the log in /d'), (50.1, 'started, term 1, log 1001 entries'),
+                 (50.5, 'term 2: leader'), (90.0, 'faults: blocked none; reply loss 0.0%'),
+                 (92.0, 'term 3: leader')]
+        self.assertEqual(analyze.this_run(lines, 51.0), lines[2:5])
+
+    def test_starts(self):
+        lines = [(10.0, 'opening the log in /d'), (10.002, 'started, term 1, log 1001 entries'),
+                 (10.3, 'term 2: leader'),
+                 (20.0, 'opening the log in /d'), (20.08, 'started, term 2, log 100500 entries'),
+                 (20.3, 'caught up to index 100950')]
+        first, second = analyze.starts(lines)
+        self.assertEqual((first.entries, first.leader_term, first.catchup_ms), (1001, 2, None))
+        self.assertAlmostEqual(first.read_ms, 2, places=3)
+        self.assertAlmostEqual(first.leader_ms, 298, places=3)
+        self.assertEqual((second.entries, second.leader_term), (100500, None))
+        self.assertAlmostEqual(second.read_ms, 80, places=3)
+        self.assertAlmostEqual(second.catchup_ms, 220, places=3)
+
+    def test_leader_changes(self):
+        logs = {0: [(1.0, 'term 2: leader')], 1: [(5.0, 'term 3: candidate'), (5.1, 'term 3: leader')],
+                2: [(9.0, 'term 4: leader')]}
+        self.assertEqual(analyze.leader_changes(logs), 2)
+
+
+class ProblemsTest(unittest.TestCase):
+    @staticmethod
+    def row(**fields):
+        row = {'run': 1, 'status': 'ok', 'identical_logs': True, 'lost': 0, 'violations': 0,
+               'extra_copies': 0, 'stale_reads': 0, 'window_s': 0.55, 'follower_catchup_ms': 220}
+        row.update(fields)
+        return row
+
+    def test_a_good_run_passes(self):
+        for name, variant in [('exp1', 'leader-crash'), ('exp2', 'log-1000'), ('exp3', 'dedup'),
+                              ('exp4', 'safe')]:
+            self.assertEqual(analyze.problems(name, variant, [self.row()]), [], variant)
+
+    def test_failures(self):
+        self.assertTrue(analyze.problems('exp1', 'leader-crash', [self.row(status='failed: x')]))
+        self.assertTrue(analyze.problems('exp1', 'leader-crash', [self.row(identical_logs=False)]))
+        self.assertTrue(analyze.problems('exp1', 'leader-crash', [self.row(lost=1)]))
+        self.assertTrue(analyze.problems('exp1', 'leader-crash', [self.row(window_s=2.0)]))
+        self.assertTrue(analyze.problems('exp2', 'log-1000', [self.row(follower_catchup_ms=None)]))
+        self.assertTrue(analyze.problems('exp4', 'safe', [self.row(violations=3)]))
+        self.assertTrue(analyze.problems('exp1', 'leader-crash', [self.row(error='KeyError')]))
+
+    def test_follower_crash_has_no_window_limit(self):
+        self.assertEqual(analyze.problems('exp1', 'follower-crash', [self.row(window_s=None)]), [])
+
+    def test_controls_must_show_their_effect_in_every_run(self):
+        self.assertEqual(analyze.problems('exp3', 'no-dedup',
+                                          [self.row(extra_copies=5, violations=5)]), [])
+        self.assertTrue(analyze.problems('exp3', 'no-dedup',
+                                         [self.row(extra_copies=5), self.row(run=2)]))
+        self.assertEqual(analyze.problems('exp4', 'unsafe-reads',
+                                          [self.row(stale_reads=9, violations=12)]), [])
+        self.assertTrue(analyze.problems('exp4', 'unsafe-reads', [self.row()]))
+        self.assertTrue(analyze.problems('exp3', 'no-dedup', [self.row(extra_copies=5, lost=1)]))
+
+
 if __name__ == '__main__':
     unittest.main()
