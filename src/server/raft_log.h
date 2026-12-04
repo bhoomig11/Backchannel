@@ -12,9 +12,6 @@
 
 namespace backchannel::server {
 
-// CRC-32 (IEEE), as in zlib.
-std::uint32_t crc32(const std::string &bytes);
-
 // The Raft log, currentTerm and votedFor, on disk in one directory:
 //   raft.log    records: len u32 | crc32 u32 | encoded entry
 //   raft.state  term u64 | has_vote u8 | voted_for u32, replaced by rename

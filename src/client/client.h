@@ -33,6 +33,9 @@ struct GetResult {
     int attempts = 0;
 };
 
+// The store key of a chat channel.
+std::string channel_key(const std::string &channel);
+
 // Not thread-safe: one Client per thread.
 class Client {
   public:
@@ -47,8 +50,8 @@ class Client {
   private:
     using Clock = std::chrono::steady_clock;
 
-    static constexpr int kRequestTimeoutMs = 1000; // 1s
-    static constexpr std::chrono::milliseconds kRetryCap{10000}; //10sec
+    static constexpr int kRequestTimeoutMs = 1000;
+    static constexpr std::chrono::milliseconds kRetryCap{10000};
     static constexpr std::chrono::milliseconds kElectionTimeoutMax{500};
 
     Config config_;
@@ -59,7 +62,6 @@ class Client {
     std::uint64_t client_id_;
     std::uint64_t next_seq_ = 1;
 
-    static std::string key_for(const std::string &channel);
     std::uint32_t group_for(const std::string &key) const;
     std::uint32_t first_target(std::uint32_t group);
     std::uint32_t next_target(std::uint32_t group, std::uint32_t current) const;

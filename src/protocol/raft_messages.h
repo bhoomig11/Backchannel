@@ -36,14 +36,14 @@ struct VoteReply {
     bool granted;
 };
 
-// replicate log entries or send as heartbeat
+// Log entries to replicate; with no entries, a heartbeat.
 struct AppendEntries {
     std::uint64_t term;
     std::uint32_t leader_id;
     std::uint64_t prev_log_index;
     std::uint64_t prev_log_term;
     std::uint64_t leader_commit;
-    std::vector<Entry> entries; //empty for heartbeat
+    std::vector<Entry> entries;
 };
 
 struct AppendReply {

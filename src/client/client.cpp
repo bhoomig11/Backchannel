@@ -22,6 +22,10 @@ std::uint64_t random_seed() {
 
 } // namespace
 
+std::string channel_key(const std::string &channel) {
+    return "channel/" + channel + "/msgs";
+}
+
 Client::Client(Config config)
     : config_(std::move(config)),
       connector_(kRequestTimeoutMs),
@@ -38,7 +42,7 @@ AppendResult Client::append(const std::string &channel, const std::string &sende
         return {AppendResult::Outcome::failed, "empty sender or text, or message too large"};
     }
 
-    Request request{client_id_, next_seq_++, Request::Operation::append, key_for(channel),
+    Request request{client_id_, next_seq_++, Request::Operation::append, channel_key(channel),
                     record->message()};
     int attempts = 0;
     std::optional<Response> reply = send_with_retries(request, group_for(request.key), attempts);
@@ -67,7 +71,7 @@ AppendResult Client::append_result(const std::optional<Response> &reply) {
 }
 
 GetResult Client::get(const std::string &channel) {
-    Request request{client_id_, next_seq_++, Request::Operation::get, key_for(channel), ""};
+    Request request{client_id_, next_seq_++, Request::Operation::get, channel_key(channel), ""};
     int attempts = 0;
     std::optional<Response> reply = send_with_retries(request, group_for(request.key), attempts);
     GetResult result = get_result(reply);
@@ -98,10 +102,6 @@ GetResult Client::get_result(const std::optional<Response> &reply) {
     default:
         return {GetResult::Outcome::failed, {}, "unexpected reply status"};
     }
-}
-
-std::string Client::key_for(const std::string &channel) {
-    return "channel/" + channel + "/msgs";
 }
 
 std::uint32_t Client::group_for(const std::string &key) const {

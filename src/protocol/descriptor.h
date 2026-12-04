@@ -1,5 +1,5 @@
-#ifndef DESCRIPTOR_H
-#define DESCRIPTOR_H
+#ifndef BACKCHANNEL_DESCRIPTOR_H
+#define BACKCHANNEL_DESCRIPTOR_H
 
 #include <unistd.h>
 
@@ -26,4 +26,4 @@ public:
     int release() noexcept { int fd = fd_; fd_ = -1; return fd; }
 };
 
-#endif // DESCRIPTOR_H
+#endif // BACKCHANNEL_DESCRIPTOR_H

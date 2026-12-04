@@ -46,14 +46,14 @@ std::optional<Listener> Listener::listen_on(uint16_t port, uint8_t backlog) {
     }
 
     Socket listening;
-    listening.Init(std::move(fd));
+    listening.init(std::move(fd));
     return Listener(std::move(listening));
 }
 
 std::optional<Socket> Listener::try_accept() const {
     int sockfd;
     do {
-        sockfd = ::accept(socket_.Handle(), nullptr, nullptr);
+        sockfd = ::accept(socket_.handle(), nullptr, nullptr);
     } while (sockfd < 0 && errno == EINTR);
 
     if (sockfd < 0) {
@@ -68,6 +68,6 @@ std::optional<Socket> Listener::try_accept() const {
     }
 
     Socket socket;
-    socket.Init(FileDescriptor(sockfd));
+    socket.init(FileDescriptor(sockfd));
     return socket;
 }

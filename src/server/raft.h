@@ -64,15 +64,6 @@ class Raft {
     Leadership leadership() const;
     bool is_peer(std::uint32_t id) const;  // in this group, not this server
 
-    // Called by the ticker; public for tests.
-    void start_election();
-
-    std::uint64_t term() const { return log_.term(); }
-    std::optional<std::uint32_t> voted_for() const { return log_.voted_for(); }
-    std::uint64_t commit_index() const { return commit_index_; }
-    std::uint64_t last_applied() const { return last_applied_; }
-    const RaftLog &log() const { return log_; }
-
   private:
     using Clock = std::chrono::steady_clock;
     enum class Role { follower, candidate, leader };
@@ -126,6 +117,9 @@ class Raft {
     std::tuple<std::uint64_t, Role, std::optional<std::uint32_t>> last_noted_{0, Role::follower,
                                                                              std::nullopt};
 
+    std::uint64_t term() const { return log_.term(); }
+    std::optional<std::uint32_t> voted_for() const { return log_.voted_for(); }
+
     void ticker_loop();
     void applier_loop();
     void flusher_loop();
@@ -142,6 +136,7 @@ class Raft {
     void advance_commit();
     std::uint64_t propose(raft::Entry entry);  // returns the entry's index
 
+    void start_election();
     void step_down(std::uint64_t term);  // adopts a higher term as a follower
     void become_follower(std::uint32_t leader);
     void become_leader();

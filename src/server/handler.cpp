@@ -47,11 +47,4 @@ Response Handler::reply(const Request &request, Status status) const {
     return {request.client_id, request.seq_no, status, me_, group_, std::nullopt, ""};
 }
 
-Response Handler::handle(const Request &request, const Leadership &leadership) const {
-    if (std::optional<Response> rejected = check(request, leadership)) {
-        return *rejected;
-    }
-    return request.op == Request::Operation::get ? read(request) : reply(request, Status::ok);
-}
-
 } // namespace backchannel::server

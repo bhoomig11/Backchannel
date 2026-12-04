@@ -1,5 +1,5 @@
-#ifndef CONNECTOR_H
-#define CONNECTOR_H
+#ifndef BACKCHANNEL_CONNECTOR_H
+#define BACKCHANNEL_CONNECTOR_H
 
 #include <cstdint>
 #include <optional>
@@ -21,4 +21,4 @@ class Connector {
     int timeout_ms_;
 };
 
-#endif
+#endif // BACKCHANNEL_CONNECTOR_H

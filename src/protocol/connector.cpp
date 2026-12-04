@@ -27,6 +27,6 @@ std::optional<Socket> Connector::connect_to(const std::string &host, uint16_t po
     }
 
     Socket socket;
-    socket.Init(std::move(fd));
+    socket.init(std::move(fd));
     return socket;
 }

@@ -14,11 +14,11 @@ static bool set_fd_timeouts(int fd, int ms) {
 
 bool set_timeouts(const FileDescriptor &fd, int ms) { return set_fd_timeouts(fd.get(), ms); }
 
-bool set_timeouts(const Socket &socket, int ms) { return set_fd_timeouts(socket.Handle(), ms); }
+bool set_timeouts(const Socket &socket, int ms) { return set_fd_timeouts(socket.handle(), ms); }
 
-int Socket::Handle() const { return sockfd_.get(); }
+int Socket::handle() const { return sockfd_.get(); }
 
-void Socket::Init(FileDescriptor sockfd) {
+void Socket::init(FileDescriptor sockfd) {
     assert(!sockfd_.valid() && sockfd.valid());
     sockfd_ = std::move(sockfd);
 }
@@ -30,7 +30,7 @@ int send_all(const Socket &socket, const char *buffer, size_t len) {
     while (bytes_sent < len) {
         // MSG_NOSIGNAL: if the peer is gone, return -1 (EPIPE) instead of
         // raising SIGPIPE, which would kill the process.
-        ssize_t bytes = send(socket.Handle(), buffer + bytes_sent,
+        ssize_t bytes = send(socket.handle(), buffer + bytes_sent,
                              len - bytes_sent, MSG_NOSIGNAL);
         if (bytes < 0 && errno == EINTR) {
             continue;
@@ -47,7 +47,7 @@ int recv_all(const Socket &socket, char *buffer, size_t len) {
     size_t bytes_rcvd = 0;
     while (bytes_rcvd < len) {
         ssize_t bytes =
-            recv(socket.Handle(), buffer + bytes_rcvd, len - bytes_rcvd, 0);
+            recv(socket.handle(), buffer + bytes_rcvd, len - bytes_rcvd, 0);
         if (bytes < 0 && errno == EINTR) {
             continue;
         }

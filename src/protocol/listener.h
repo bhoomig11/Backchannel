@@ -1,5 +1,5 @@
-#ifndef LISTENER_H
-#define LISTENER_H
+#ifndef BACKCHANNEL_LISTENER_H
+#define BACKCHANNEL_LISTENER_H
 
 #include <cstdint>
 #include <optional>
@@ -16,8 +16,9 @@ class Listener {
     std::optional<Socket> try_accept() const;
 
   private:
-    explicit Listener(Socket listening);
     Socket socket_;
+
+    explicit Listener(Socket listening);
 };
 
-#endif
+#endif // BACKCHANNEL_LISTENER_H

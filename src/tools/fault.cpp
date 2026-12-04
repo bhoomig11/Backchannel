@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "../client/client.h"
 #include "../protocol/config.h"
 #include "../protocol/connector.h"
 #include "../protocol/fault_messages.h"
@@ -59,7 +60,7 @@ bool send_faults(const Config &config, std::uint32_t id, const fault::FaultContr
 int find_leader(const Config &config, std::uint32_t group) {
     std::string key;
     for (int c = 0;; ++c) {
-        key = "channel/" + std::to_string(c) + "/msgs";
+        key = client::channel_key(std::to_string(c));
         if (group_for_key(key, config.groups.size()) == group) break;
     }
     std::map<std::uint32_t, int> votes;

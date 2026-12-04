@@ -24,9 +24,6 @@ class Handler {
     // A reply to this request from this server, with no value.
     store::Response reply(const store::Request &request, store::Response::Status status) const;
 
-    // check(), then read() for a Get or an ok for an Append, which the caller replicates.
-    store::Response handle(const store::Request &request, const Leadership &leadership) const;
-
   private:
     const Config &config_;
     std::uint32_t me_;

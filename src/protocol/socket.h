@@ -1,5 +1,5 @@
-#ifndef SOCKET_H
-#define SOCKET_H
+#ifndef BACKCHANNEL_SOCKET_H
+#define BACKCHANNEL_SOCKET_H
 
 #include <cstddef>
 #include "descriptor.h"
@@ -8,8 +8,8 @@ class Socket {
   public:
     Socket() = default;
 
-    int Handle() const;
-    void Init(FileDescriptor sockfd);
+    int handle() const;
+    void init(FileDescriptor sockfd);
     bool valid() const;
 
   private:
@@ -32,4 +32,4 @@ int send_all(const Socket &socket, const char *buffer, size_t len);
 //   -1   error, timeout (errno EAGAIN/EWOULDBLOCK), or peer closed mid-message
 int recv_all(const Socket &socket, char *buffer, size_t len);
 
-#endif
+#endif // BACKCHANNEL_SOCKET_H

@@ -54,11 +54,16 @@ class Reader {
 
     bool get_bytes(std::string &out) {
         std::uint32_t len;
-        if (!get(len) || in_.size() - pos_ < len) {
+        return get(len) && get_raw(out, len);
+    }
+
+    // Exactly n bytes, with no length prefix.
+    bool get_raw(std::string &out, std::size_t n) {
+        if (in_.size() - pos_ < n) {
             return false;
         }
-        out = in_.substr(pos_, len);
-        pos_ += len;
+        out = in_.substr(pos_, n);
+        pos_ += n;
         return true;
     }
 

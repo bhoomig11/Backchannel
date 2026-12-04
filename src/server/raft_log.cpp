@@ -73,8 +73,7 @@ std::size_t encoded_size(const Entry &entry) {
     return raft::ENTRY_OVERHEAD + entry.key.size() + entry.value.size();
 }
 
-} // namespace
-
+// CRC-32 (IEEE), as in zlib.
 std::uint32_t crc32(const std::string &bytes) {
     static const std::array<std::uint32_t, 256> table = [] {
         std::array<std::uint32_t, 256> t{};
@@ -93,6 +92,8 @@ std::uint32_t crc32(const std::string &bytes) {
     }
     return crc ^ 0xFFFFFFFFu;
 }
+
+} // namespace
 
 std::optional<RaftLog> RaftLog::open(const std::string &dir) {
     if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
