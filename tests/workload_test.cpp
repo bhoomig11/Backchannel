@@ -1,6 +1,7 @@
 // build/bin/workload against 3 real server processes: prefill, run, final-read.
 #include "client/op_log.h"
 #include "process_cluster.h"
+#include <algorithm>
 #include <cstdio>
 #include <map>
 #include <set>

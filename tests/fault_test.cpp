@@ -3,6 +3,7 @@
 #include "client/client.h"
 #include "client/record.h"
 #include "process_cluster.h"
+#include <algorithm>
 #include <cstdio>
 using namespace backchannel;
 using namespace backchannel::client;
