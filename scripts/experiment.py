@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Runs Experiments 1-4 on a cluster and keeps the files of each run.
+"""Runs Experiments 1-5 on a cluster and keeps the files of each run.
 
   scripts/experiment.py exp1|exp2|exp3|exp4 --cluster FILE [--runs 5] [--only VARIANT]
                         [--batch] [--overwrite]
+  scripts/experiment.py exp5 --cluster FILE [--clients 1,2,4,8,16,32,64] [--runs 5] ...
 
 A run starts the cluster from a backup with pre-filled channels, runs the workload while
 the experiment's timeline injects faults, heals, takes a final read and stops the cluster.
@@ -16,6 +17,9 @@ Its files go to results/<exp>[-batch]/<variant>/run-<n>/:
   driver.log       every command the driver ran, and its output
   server-<id>.log  each server's log
 
+Experiment 5 runs once for each cluster file (1, 2 or 3 groups). Each step of its sweep is a
+variant, clients-<K>, in results/exp5[-batch]/g<groups>/. It has no faults and no final read.
+
 Run it on a client machine, not on a server's machine: the workload and the fault times
 then share one clock. It stops any servers of the cluster file that are running.
 Python 3.6, standard library only.
@@ -27,6 +31,7 @@ import gzip
 import json
 import os
 import re
+import resource
 import shutil
 import socket
 import subprocess
@@ -55,6 +60,7 @@ class RunError(Exception):
 
 Variant = collections.namedtuple('Variant', 'name flags messages timeline')
 Experiment = collections.namedtuple('Experiment', 'channels duration log_reads readers variants')
+Load = collections.namedtuple('Load', 'clients rate mix channels duration readers log_reads')
 
 
 def wall_us():
@@ -127,14 +133,18 @@ class Run:
     def wait_until(self, offset_s):
         time.sleep(max(0.0, self.start + offset_s - time.time()))
 
-    def leader(self):
+    def leader(self, group=0):
         deadline = time.time() + LEADER_WAIT_S
         while time.time() < deadline:
-            result = self.fault('leader', '0', check=False)
+            result = self.fault('leader', str(group), check=False)
             if result.returncode == 0:
                 return int(result.stdout.split()[0])
             time.sleep(0.1)
-        raise RunError('no leader after {} s'.format(LEADER_WAIT_S))
+        raise RunError('no leader in group {} after {} s'.format(group, LEADER_WAIT_S))
+
+    def leaders(self):
+        for group in sorted(self.cluster.groups):
+            self.leader(group)
 
     def follower(self):
         leader = self.leader()
@@ -207,6 +217,10 @@ def leader_crashes(run):
         run.restart(leader)
 
 
+def no_faults(run):
+    pass
+
+
 def crashes_and_partitions(run):
     for i, t in enumerate((10, 20, 30, 40, 50)):
         run.wait_until(t)
@@ -250,6 +264,14 @@ EXPERIMENTS = {
     ]),
 }
 
+# Experiment 5: a sweep of the client count, with no faults and no rate limit. 300 channels
+# give each of 3 groups about 100. Each step restores the backup, so every step reads
+# histories of the same length.
+SWEEP_CLIENTS = [1, 2, 4, 8, 16, 32, 64]
+SWEEP_CHANNELS = 300
+SWEEP_DURATION = 20
+SWEEP_MESSAGES = 100
+
 
 def start_from_backup(run, channels, messages):
     """Restores the pre-filled backup, building it first if it is missing or broken."""
@@ -262,7 +284,7 @@ def start_from_backup(run, channels, messages):
     # Without the run's flags: a --no-dedup pre-fill could store a retried message twice.
     run.cluster_sh('stop', env=run.plain_env)
     run.cluster_sh('start', env=run.plain_env)
-    run.leader()
+    run.leaders()
     run.workload('prefill', '--clients', str(CLIENTS), '--channels', str(channels),
                  '--messages', str(messages), '--log', os.path.join(SCRATCH, 'prefill.log'),
                  env=run.plain_env)
@@ -317,7 +339,11 @@ def collect(run, folder):
     shutil.move(run.folder, folder)
 
 
-def do_run(name, exp, variant, number, cluster, batch, folder):
+def cpu_seconds(usage):
+    return usage.ru_utime + usage.ru_stime
+
+
+def do_run(name, variant, load, final, number, cluster, batch, folder):
     scratch = os.path.join(SCRATCH, 'run')
     shutil.rmtree(scratch, ignore_errors=True)
     os.makedirs(scratch)
@@ -325,23 +351,28 @@ def do_run(name, exp, variant, number, cluster, batch, folder):
     run = Run(cluster, scratch, flags)
     info = {
         'experiment': name, 'variant': variant.name, 'run': number,
-        'cluster': os.path.relpath(cluster.path, REPO), 'server_flags': flags,
-        'clients': CLIENTS, 'rate': RATE, 'mix': 'update', 'channels': exp.channels,
-        'prefill_messages': variant.messages, 'duration_s': exp.duration,
-        'log_reads': exp.log_reads, 'readers': exp.readers, 'driver_host': socket.gethostname(),
+        'cluster': os.path.relpath(cluster.path, REPO), 'groups': len(cluster.groups),
+        'server_flags': flags, 'clients': load.clients, 'rate': load.rate or None,
+        'mix': load.mix, 'channels': load.channels, 'prefill_messages': variant.messages,
+        'duration_s': load.duration, 'log_reads': load.log_reads, 'readers': load.readers,
+        'driver_host': socket.gethostname(), 'driver_cpus': os.cpu_count(),
         'version': git_version(), 'start_us': wall_us(), 'status': 'interrupted',
     }
     workload = None
     try:
-        start_from_backup(run, exp.channels, variant.messages)
-        run.leader()
+        start_from_backup(run, load.channels, variant.messages)
+        run.leaders()
         argv = [WORKLOAD] + cluster.args + [
-            'run', '--clients', str(CLIENTS), '--mix', 'update', '--channels', str(exp.channels),
-            '--duration', str(exp.duration), '--rate', str(RATE), '--readers', str(exp.readers),
-            '--log', os.path.join(scratch, 'workload.log')]
-        if exp.log_reads:
+            'run', '--clients', str(load.clients), '--mix', load.mix,
+            '--channels', str(load.channels), '--duration', str(load.duration),
+            '--readers', str(load.readers), '--log', os.path.join(scratch, 'workload.log')]
+        if load.rate:
+            argv += ['--rate', str(load.rate)]
+        if load.log_reads:
             argv.append('--log-reads')
+        info['driver_load_before'] = os.getloadavg()[0]
         with open(os.path.join(scratch, 'workload.out'), 'w') as out:
+            before = cpu_seconds(resource.getrusage(resource.RUSAGE_CHILDREN))
             run.event('workload', 'begin')
             workload = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT)
             run.start = time.time()
@@ -349,7 +380,11 @@ def do_run(name, exp, variant, number, cluster, batch, folder):
             if workload.wait() != 0:
                 raise RunError('workload exited with {}'.format(workload.returncode))
             run.event('workload', 'end')
-        info['identical_logs'] = finish(run, exp.channels)
+            # The CPU of the children reaped meanwhile: the workload and the timeline's commands.
+            info['client_cpu_s'] = round(
+                cpu_seconds(resource.getrusage(resource.RUSAGE_CHILDREN)) - before, 2)
+        if final:
+            info['identical_logs'] = finish(run, load.channels)
         info['status'] = 'ok'
     except RunError as error:
         info['status'] = 'failed: {}'.format(error)
@@ -378,12 +413,22 @@ def git_version():
     return git('rev-parse', '--short', 'HEAD') + ('-dirty' if dirty else '')
 
 
+def client_counts(text):
+    counts = [int(c) for c in text.split(',')]
+    if not counts or min(counts) < 1:
+        raise argparse.ArgumentTypeError('a list of client counts such as 1,2,4')
+    return counts
+
+
 def main():
-    parser = argparse.ArgumentParser(description='Run Experiments 1-4 (plan-report.typ).')
-    parser.add_argument('experiment', choices=sorted(EXPERIMENTS))
-    parser.add_argument('--cluster', required=True, help='a cluster file with one group')
+    parser = argparse.ArgumentParser(description='Run Experiments 1-5 (plan-report.typ).')
+    parser.add_argument('experiment', choices=sorted(EXPERIMENTS) + ['exp5'])
+    parser.add_argument('--cluster', required=True,
+                        help='a cluster file: one group for Experiments 1-4')
     parser.add_argument('--runs', type=int, default=5)
     parser.add_argument('--only', help='run only this variant')
+    parser.add_argument('--clients', type=client_counts, default=SWEEP_CLIENTS,
+                        help='Experiment 5: the client counts of the sweep')
     parser.add_argument('--batch', action='store_true', help='servers batch (Experiment 6)')
     parser.add_argument('--overwrite', action='store_true', help='replace existing runs')
     args = parser.parse_args()
@@ -392,27 +437,38 @@ def main():
         if not os.access(binary, os.X_OK):
             sys.exit('{} not found; run make'.format(binary))
     cluster = Cluster(args.cluster)
-    if len(cluster.groups) != 1 or 0 not in cluster.groups:
-        sys.exit('Experiments 1-4 use one group: use a cluster file with group 0 only')
-    exp = EXPERIMENTS[args.experiment]
-    variants = [v for v in exp.variants if args.only in (None, v.name)]
-    if not variants:
-        sys.exit('no variant {}; choose from {}'.format(
-            args.only, ', '.join(v.name for v in exp.variants)))
-
     base = os.path.join(RESULTS, args.experiment + ('-batch' if args.batch else ''))
-    plan = [(v, n, os.path.join(base, v.name, 'run-{}'.format(n)))
-            for v in variants for n in range(1, args.runs + 1)]
-    existing = [folder for _, _, folder in plan if os.path.exists(folder)]
+    if args.experiment == 'exp5':
+        load = Load(None, 0, 'read', SWEEP_CHANNELS, SWEEP_DURATION, 0, False)
+        steps = [(Variant('clients-{}'.format(k), [], SWEEP_MESSAGES, no_faults),
+                  load._replace(clients=k)) for k in args.clients]
+        base = os.path.join(base, 'g{}'.format(len(cluster.groups)))
+        final = False
+    else:
+        if len(cluster.groups) != 1 or 0 not in cluster.groups:
+            sys.exit('Experiments 1-4 use one group: use a cluster file with group 0 only')
+        exp = EXPERIMENTS[args.experiment]
+        load = Load(CLIENTS, RATE, 'update', exp.channels, exp.duration, exp.readers,
+                    exp.log_reads)
+        steps = [(v, load) for v in exp.variants]
+        final = True
+    chosen = [(v, load) for v, load in steps if args.only in (None, v.name)]
+    if not chosen:
+        sys.exit('no variant {}; choose from {}'.format(
+            args.only, ', '.join(v.name for v, _ in steps)))
+
+    plan = [(v, load, n, os.path.join(base, v.name, 'run-{}'.format(n)))
+            for v, load in chosen for n in range(1, args.runs + 1)]
+    existing = [folder for _, _, _, folder in plan if os.path.exists(folder)]
     if existing and not args.overwrite:
         sys.exit('{} runs exist already, for example {}; use --overwrite to replace them'.format(
             len(existing), os.path.relpath(existing[0], REPO)))
 
     failed = 0
-    for variant, number, folder in plan:
+    for variant, load, number, folder in plan:
         print('{} {} run {}/{} ...'.format(args.experiment, variant.name, number, args.runs),
               flush=True)
-        info = do_run(args.experiment, exp, variant, number, cluster, args.batch, folder)
+        info = do_run(args.experiment, variant, load, final, number, cluster, args.batch, folder)
         seconds = (info['end_us'] - info['start_us']) / 1e6
         print('  {} in {:.0f} s; identical logs: {}; {}'.format(
             info['status'], seconds, info.get('identical_logs', '-'),
