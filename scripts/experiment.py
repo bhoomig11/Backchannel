@@ -124,8 +124,7 @@ class Run:
         self.group = cluster.groups[0]
         self.down = set()
         self.start = time.time()  # reset when the workload starts; the timeline counts from it
-        self.env = dict(os.environ, SERVER_FLAGS=' '.join(flags))
-        self.plain_env = dict(os.environ, SERVER_FLAGS='')
+        self.flags = flags
         self.events = open(os.path.join(folder, 'events.log'), 'w')
         self.log = open(os.path.join(folder, 'driver.log'), 'w')
 
@@ -133,15 +132,17 @@ class Run:
         self.events.close()
         self.log.close()
 
-    def command(self, argv, check=True, env=None, stdout=None):
-        """Runs argv and logs it. Its output goes to driver.log, or to stdout if given."""
+    def command(self, argv, check=True, flags=None, stdout=None):
+        """Runs argv and logs it. Its output goes to driver.log, or to stdout if given.
+        cluster.sh starts servers with flags, or with the run's flags if flags is None."""
+        env = dict(os.environ, SERVER_FLAGS=' '.join(self.flags if flags is None else flags))
         self.log.write('$ ' + ' '.join(argv) + '\n')
         self.log.flush()
         if stdout:
-            result = subprocess.run(argv, stdout=stdout, stderr=self.log, env=env or self.env)
+            result = subprocess.run(argv, stdout=stdout, stderr=self.log, env=env)
         else:
             result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    universal_newlines=True, env=env or self.env)
+                                    universal_newlines=True, env=env)
             self.log.write(result.stdout)
         self.log.flush()
         if check and result.returncode != 0:
@@ -149,14 +150,14 @@ class Run:
                                                         result.returncode))
         return result
 
-    def cluster_sh(self, action, *args, check=True, env=None):
-        return self.command([CLUSTER_SH, action, self.cluster.path] + list(args), check, env)
+    def cluster_sh(self, action, *args, check=True, flags=None):
+        return self.command([CLUSTER_SH, action, self.cluster.path] + list(args), check, flags)
 
     def fault(self, *args, check=True):
         return self.command([FAULT] + self.cluster.args + list(args), check)
 
-    def workload(self, *args, check=True, env=None):
-        return self.command([WORKLOAD] + self.cluster.args + list(args), check, env)
+    def workload(self, *args, check=True):
+        return self.command([WORKLOAD] + self.cluster.args + list(args), check)
 
     def event(self, action, phase, **fields):
         extra = ''.join(' {}={}'.format(k, v) for k, v in sorted(fields.items()))
@@ -209,6 +210,23 @@ class Run:
 
 # Timelines. Each runs while the workload runs, with times in seconds from its start.
 
+def crash_leader(run, at, down_s=5):
+    """Kills the leader at the given time and restarts it down_s seconds later."""
+    run.wait_until(at)
+    leader = run.leader()
+    run.kill(leader, 'leader')
+    run.wait_until(at + down_s)
+    run.restart(leader)
+
+
+def partition_leader(run, at, cut_s):
+    """Cuts the leader off from its followers at the given time and heals cut_s seconds later."""
+    run.wait_until(at)
+    run.partition(run.leader())
+    run.wait_until(at + cut_s)
+    run.heal()
+
+
 def leader_crash(run):
     run.wait_until(10)
     run.kill(run.leader(), 'leader')
@@ -220,11 +238,7 @@ def follower_crash(run):
 
 
 def leader_partition(run):
-    run.wait_until(10)
-    leader = run.leader()
-    run.partition(leader)
-    run.wait_until(20)
-    run.heal()
+    partition_leader(run, 10, 10)
 
 
 def crash_recovery(run):
@@ -243,11 +257,7 @@ def crash_recovery(run):
 
 def leader_crashes(run):
     for t in (10, 20, 30, 40, 50):
-        run.wait_until(t)
-        leader = run.leader()
-        run.kill(leader, 'leader')
-        run.wait_until(t + 5)
-        run.restart(leader)
+        crash_leader(run, t)
 
 
 def no_faults(run):
@@ -256,16 +266,10 @@ def no_faults(run):
 
 def crashes_and_partitions(run):
     for i, t in enumerate((10, 20, 30, 40, 50)):
-        run.wait_until(t)
-        leader = run.leader()
         if i % 2 == 0:
-            run.kill(leader, 'leader')
-            run.wait_until(t + 5)
-            run.restart(leader)
+            crash_leader(run, t)
         else:
-            run.partition(leader)
-            run.wait_until(t + 5)
-            run.heal()
+            partition_leader(run, t, 5)
 
 
 # Experiment 3 drops 20% of client replies with a server flag, so the loss is a property of
@@ -321,12 +325,11 @@ def start_from_backup(run, channels, messages):
     print('  building backup {}: {} messages on each of {} channels'.format(
         name, messages, channels), flush=True)
     # Without the run's flags: a --no-dedup pre-fill could store a retried message twice.
-    run.cluster_sh('stop', env=run.plain_env)
-    run.cluster_sh('start', env=run.plain_env)
+    run.cluster_sh('stop', flags=[])
+    run.cluster_sh('start', flags=[])
     run.leaders()
     run.workload('prefill', '--clients', str(PREFILL_CLIENTS), '--channels', str(channels),
-                 '--messages', str(messages), '--log', os.path.join(SCRATCH, 'prefill.log'),
-                 env=run.plain_env)
+                 '--messages', str(messages), '--log', os.path.join(SCRATCH, 'prefill.log'))
     run.cluster_sh('backup', name)
     run.cluster_sh('restore', name)
 

@@ -78,11 +78,12 @@ probe() {
 hosts() { printf '%s\n' "${HOSTS[@]}" | sort -u; }
 
 # A background job's $! must be the server itself, so the launch is its own command, not part of an && chain.
-# The log is appended to, so a restart keeps the lines from before the crash. start clears it.
+# The server's own host writes its log: a fresh start (>) clears it, a restart (>>) keeps the lines from
+# before the crash. Clearing it from another host could miss the file, because of that host's NFS cache.
 launch() {
-    local id=$1
+    local id=$1 redirect=$2
     run_on "${HOSTS[$id]}" "mkdir -p '$DATA/server-$id' '$LOGS' && chmod 700 '$DATA' || exit 1
-nohup '$BIN' --me $id --data-dir '$DATA/server-$id' $SERVER_FLAGS$ARGS >> '$LOGS/server-$id.log' 2>&1 < /dev/null &
+nohup '$BIN' --me $id --data-dir '$DATA/server-$id' $SERVER_FLAGS$ARGS $redirect '$LOGS/server-$id.log' 2>&1 < /dev/null &
 echo \$! > '$(pidfile "$id")'"
 }
 
@@ -157,7 +158,6 @@ start_all() {
         fi
     done
     wipe_data
-    for id in "${IDS[@]}"; do rm -f "$LOGS/server-$id.log"; done  # logs/ is on NFS, seen by every host
     if [ -n "$backup" ]; then
         for id in "${IDS[@]}"; do
             run_on "${HOSTS[$id]}" "mkdir -p '$DATA' && chmod 700 '$DATA' &&
@@ -168,7 +168,7 @@ cp -a '$(backup_dir "$backup" "$id")' '$DATA/server-$id'" || {
             }
         done
     fi
-    for id in "${IDS[@]}"; do launch "$id" || failed=1; done
+    for id in "${IDS[@]}"; do launch "$id" '>' || failed=1; done
     for id in "${IDS[@]}"; do wait_ready "$id" || failed=1; done
     if [ $failed -ne 0 ]; then
         stop_all > /dev/null
@@ -236,7 +236,7 @@ case "$CMD" in
             echo "server $3 is already running" >&2
             exit 1
         fi
-        launch "$3" && wait_ready "$3" || exit 1
+        launch "$3" '>>' && wait_ready "$3" || exit 1
         ;;
     log)
         # Read on the server's own host: another host's NFS cache can still hide a new file.

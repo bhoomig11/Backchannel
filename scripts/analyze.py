@@ -312,10 +312,10 @@ def percentile(values, q):
 
 def this_run(lines, begin_s):
     """The lines from the server's last start before the workload began to its last heal.
-    A log can still hold lines of a backup build or of an earlier run, because cluster.sh
-    start deletes it on the driver machine, whose NFS cache can miss the file. Comparing a
-    server time with begin_s crosses clocks, but the run's start comes about 1 s before the
-    workload and an earlier one at least 10 s before it, far more than the clock offset."""
+    A log can hold lines from before the run: a restore starts the servers with a fresh log,
+    but older runs (and their backup builds) kept appending. Comparing a server time with
+    begin_s crosses clocks, but the run's start comes about 1 s before the workload and an
+    earlier one at least 10 s before it, far more than the clock offset."""
     opened = [i for i, (t, x) in enumerate(lines) if x.startswith('opening the log') and t < begin_s]
     lines = lines[opened[-1]:] if opened else lines
     heals = [i for i, (_, x) in enumerate(lines) if x.startswith('faults:')]
