@@ -53,22 +53,13 @@ Each experiment folder, for example `experiments/exp1/`, has:
 
 You need a Khoury account. The Khoury machines already have everything that the project needs: g++ 8.5, make, bash, ssh and Python 3.6. The experiment script installs matplotlib itself (step 5.2).
 
-1. Copy the zip file to Khoury, from your own computer:
-   ```
-   scp backchannel.zip <user>@login.khoury.northeastern.edu:
-   ```
-2. Log in to a Khoury Linux machine, for example linux-081:
+1. Log in to a Khoury Linux machine, for example linux-081, and go to the project folder. Keep the project folder in your home folder: all Khoury machines share it, so the servers on the other machines use the same programs.
    ```
    ssh <user>@login.khoury.northeastern.edu
    ssh linux-081.khoury.northeastern.edu
+   cd <project folder>
    ```
-3. Unzip the project in your home folder:
-   ```
-   cd ~
-   unzip backchannel.zip
-   cd backchannel
-   ```
-4. Set up passwordless ssh between the Khoury machines. Do this one time. Your home folder is shared by all Khoury machines, so one key serves all of them. If you already have a key in `~/.ssh/id_ed25519`, do not make a new one; do only the second and third commands.
+2. Set up passwordless ssh between the Khoury machines. Do this one time. Your home folder is shared by all Khoury machines, so one key serves all of them. If you already have a key in `~/.ssh/id_ed25519`, do not make a new one; do only the second and third commands.
    ```
    ssh-keygen -t ed25519            # press Enter at each question: no passphrase
    cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys
@@ -78,11 +69,11 @@ You need a Khoury account. The Khoury machines already have everything that the 
    ```
    ssh linux-071.khoury.northeastern.edu hostname
    ```
-5. Check the compiler. The version must be 8.5 or later:
+3. Check the compiler. The version must be 8.5 or later:
    ```
    g++ --version
    ```
-6. Compile:
+4. Compile:
    ```
    make
    ```
@@ -190,7 +181,7 @@ The results go to `reruns/`, with the same layout as `experiments/`. A rerun nev
 - `reruns/exp1/summary.txt`: the result of Experiment 1, as text. Read it with `cat` or `less`.
 - `reruns/exp1/report.pdf`: the same, with graphs. The Khoury machines have no PDF viewer, so copy the reports to your own computer:
   ```
-  scp -r <user>@login.khoury.northeastern.edu:backchannel/reruns .
+  scp -r <user>@login.khoury.northeastern.edu:<project folder>/reruns .
   ```
 - `reruns/exp1/data/`: the numbers, in CSV files.
 - `reruns/exp1/runs/<variant>/run-<n>/`: the files of each run: the client operation log, the fault times (`events.log`), the server logs, and `driver.log`, every command that the driver ran.
