@@ -221,5 +221,38 @@ class ProblemsTest(unittest.TestCase):
         self.assertTrue(analyze.problems('exp3', 'no-dedup', [self.row(extra_copies=5, lost=1)]))
 
 
+class SweepTest(unittest.TestCase):
+    @staticmethod
+    def steps(groups, throughputs, cpu=0.3):
+        return [{'groups': groups, 'clients': 2 ** i, 'ops_per_s_median': t,
+                 'get_p50_ms_median': 1.0, 'client_cpu_max': cpu}
+                for i, t in enumerate(throughputs)]
+
+    def test_peak_is_the_first_step_the_next_beats_by_under_5_percent(self):
+        steps = self.steps(1, [100, 190, 300, 310, 400]) + self.steps(3, [100, 280, 800, 830])
+        g1, g3 = analyze.sweep_peaks(steps)
+        self.assertEqual((g1['peak_clients'], g1['ops_per_s'], g1['reached']), (4, 300, True))
+        self.assertEqual(g1['max_ops_per_s'], 400)
+        self.assertEqual((g3['peak_clients'], g3['ops_per_s']), (4, 800))
+        self.assertAlmostEqual(g3['speedup'], 800 / 300)
+
+    def test_peak_not_reached_when_every_step_gains(self):
+        peak, = analyze.sweep_peaks(self.steps(1, [100, 200, 400]))
+        self.assertEqual((peak['peak_clients'], peak['reached']), (4, False))
+
+    def test_problems(self):
+        good = [{'groups': 1, 'clients': 1, 'run': 1, 'status': 'ok', 'failed': 0}]
+        peaks = analyze.sweep_peaks(self.steps(1, [100, 300, 310]) + self.steps(3, [100, 800, 820]))
+        self.assertEqual(analyze.sweep_problems(good, peaks), [])
+        self.assertTrue(analyze.sweep_problems([dict(good[0], failed=2)], peaks))
+        self.assertTrue(analyze.sweep_problems([dict(good[0], status='failed: x')], peaks))
+        low = analyze.sweep_peaks(self.steps(1, [100, 300, 310]) + self.steps(3, [100, 700, 710]))
+        self.assertTrue(analyze.sweep_problems(good, low))
+        busy = analyze.sweep_peaks(self.steps(1, [100, 300, 310]) +
+                                   self.steps(3, [100, 800, 820], cpu=0.95))
+        self.assertTrue(analyze.sweep_problems(good, busy))
+        self.assertTrue(analyze.sweep_problems(good, analyze.sweep_peaks(self.steps(1, [1, 2]))))
+
+
 if __name__ == '__main__':
     unittest.main()
