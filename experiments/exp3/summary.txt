@@ -7,7 +7,9 @@ Setup:    1 group, 10 clients at most 20 ops/s each, update-heavy mix, 10 channe
           s, 20% of client replies dropped, a leader crash every 10 s (restarted 5 s
           later). The control turns off the dedup check (--no-dedup).
 
-Runs: 5 of each. Each value is the median [min, max] over the runs.
+5 runs of each. A value is the median [min, max] over the runs.
+
+Results:
 
 Variant   Runs  Retried Appends  Duplicated      Extra copies    Lost  Ops/s
 --------  ----  ---------------  --------------  --------------  ----  -----------------

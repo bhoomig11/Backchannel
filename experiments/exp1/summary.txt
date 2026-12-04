@@ -7,15 +7,18 @@ Setup:    1 group, 10 clients at most 20 ops/s each, update-heavy mix, 10 channe
           s. At 10 s: kill the leader, kill a follower, or partition the leader for 10
           s.
 
-Runs: 5 of each. Each value is the median [min, max] over the runs.
+5 runs of each. A value is the median [min, max] over the runs.
 
-Variant         Runs  Window                  Leader changes  Ops/s                 Append p50/p99 ms  Lost  Violations
---------------  ----  ----------------------  --------------  --------------------  -----------------  ----  ----------
-follower-crash  5     0.050 s [0.049, 0.051]  0               200.3 [200.3, 200.3]  2.50 / 5.04        0     0
-leader-crash    5     0.552 s [0.550, 0.553]  1               197.4 [197.4, 197.4]  1.48 / 5.12        0     0
-partition       5     0.950 s [0.948, 0.956]  1               194.5 [194.5, 194.6]  1.76 / 4.53        0     0
+Results:
 
-Window: the largest gap between two successful Appends that overlaps the fault.
+Variant         Runs  Window                  Leader changes  Ops/s                 Append p50 / p99 ms  Lost  Violations
+--------------  ----  ----------------------  --------------  --------------------  -------------------  ----  ----------
+follower-crash  5     0.050 s [0.049, 0.051]  0               200.3 [200.3, 200.3]  2.50 / 5.04          0     0
+leader-crash    5     0.552 s [0.550, 0.553]  1               197.4 [197.4, 197.4]  1.48 / 5.12          0     0
+partition       5     0.950 s [0.948, 0.956]  1               194.5 [194.5, 194.6]  1.76 / 4.53          0     0
+
+Window: the largest gap between two successful Appends, over all clients, that overlaps
+the fault. It uses only the client clock.
 
 Expected: A leader crash leaves about 1 s, the request timeout, since the election
           finishes within it, and a follower crash none. A partitioned leader commits

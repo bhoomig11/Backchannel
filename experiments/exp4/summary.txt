@@ -8,14 +8,17 @@ Setup:    1 group, 8 update-heavy clients and 2 read-only clients, at most 20 op
           partition at 20 and 40 s. Every Get is checked. The control skips the read's
           heartbeat round (--unsafe-reads).
 
-Runs: 5 of each. Each value is the median [min, max] over the runs.
+5 runs of each. A value is the median [min, max] over the runs.
 
-Variant       Runs  Check 1  2    3    4  5  6  Get p50/p99 ms  Lost
-------------  ----  -------  ---  ---  -  -  -  --------------  ----
-safe          5     0        0    0    0  0  0  1.14 / 3.30     0
-unsafe-reads  5     0        325  320  0  0  0  0.64 / 1.79     0
+Checker violations per run:
+
+Variant       Runs  Check 1  2    3    4  5  6  Get p50 / p99 ms  Lost
+------------  ----  -------  ---  ---  -  -  -  ----------------  ----
+safe          5     0        0    0    0  0  0  1.14 / 3.30       0
+unsafe-reads  5     0        325  320  0  0  0  0.64 / 1.79       0
 
 Check 2 counts stale reads: reads that miss an Append acknowledged before they started.
+Check 3 counts reads that return less than an earlier read.
 
 Expected: Without the heartbeat round, a partitioned old leader returns stale reads.
 Success:  No violations in any run. The control shows stale reads in every run.

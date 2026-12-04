@@ -21,8 +21,8 @@ every message of the run. A failed Append must not appear; an unknown one may.
 Exits 1 if there is a violation.
 
 Each experiment has one folder, experiments/<exp>/ by default (--dir to change): the runs
-in runs/, and the CSV files that this script writes in data/. Every experiment also gets
-verdict.csv: whether it meets the plan's success criterion, and if not, why.
+in runs/, and the CSV files that this script writes in data/. Every row of summary.csv says
+whether it meets the plan's success criterion (passed), and if not, why (problems).
 
 exp1..exp4 measure every run in runs/<variant>/run-<n>/ and write runs.csv (one row per run)
 and summary.csv (one row per variant: median, min and max of each metric, and whether every
@@ -634,9 +634,6 @@ def analyze(name, base, runs=None, prefix=''):
                 print('  {:20} {:>10.3f}  [{:.3f}, {:.3f}]'.format(
                     metric, s[key], s[metric + '_min'], s[metric + '_max']))
     print('wrote {} in {}'.format(', '.join(written), data))
-    if not prefix:
-        write_verdict(base, ['{}: {}'.format(s['variant'], s['problems'])
-                             for s in summary if not s['passed']])
     return all(s['passed'] for s in summary)
 
 
@@ -695,6 +692,25 @@ def sweep_rows(base, folder_pattern, key):
         sys.exit('no runs in {}'.format(base))
     rows.sort(key=lambda r: (r[key], r['clients'], r['run']))
     return rows
+
+
+def with_verdict(steps, key, owned):
+    """steps with passed and problems after runs. owned is a list of (step, problem): the step
+    is (key value, clients), or None for a problem of the whole experiment."""
+    mine = collections.defaultdict(list)
+    for step, problem in owned:
+        mine[step].append(problem)
+    out = []
+    for step in steps:
+        problems = mine[(step[key], step['clients'])] + mine[None]
+        row = collections.OrderedDict()
+        for k, v in step.items():
+            row[k] = v
+            if k == 'runs':
+                row['passed'] = not problems
+                row['problems'] = '; '.join(problems)
+        out.append(row)
+    return out
 
 
 def sweep_steps(rows, key='groups'):
@@ -764,11 +780,6 @@ def sweep_problems(rows, peaks):
     return out
 
 
-def write_verdict(base, found):
-    write_data(base, (('verdict.csv', [collections.OrderedDict([
-        ('passed', not found), ('problems', '; '.join(found))])]),))
-
-
 def write_data(base, tables):
     data = os.path.join(base, 'data')
     os.makedirs(data, exist_ok=True)
@@ -782,7 +793,24 @@ def analyze_sweep(base):
     steps = sweep_steps(rows)
     peaks = sweep_peaks(steps)
     found = sweep_problems(rows, peaks)
-    data = write_data(base, (('runs.csv', rows), ('summary.csv', steps), ('peaks.csv', peaks)))
+    peak_of = {p['groups']: p['peak_clients'] for p in peaks}
+
+    def owner(problem):
+        m = re.match(r'g(\d+) clients-(\d+) run', problem)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+        m = re.match(r'g(\d+): still gains 5% at (\d+) clients', problem)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+        m = re.match(r'g(\d+): ', problem) or re.match(r'(\d+) groups reach', problem)
+        if m and int(m.group(1)) in peak_of:
+            return int(m.group(1)), peak_of[int(m.group(1))]
+        return None
+
+    data = write_data(base, (('runs.csv', rows),
+                             ('summary.csv', with_verdict(steps, 'groups',
+                                                          [(owner(p), p) for p in found])),
+                             ('peaks.csv', peaks)))
 
     print('groups clients      ops/s [min, max]       get p50/p99 ms  append p50/p99 ms  '
           'failed  client cpu')
@@ -804,7 +832,6 @@ def analyze_sweep(base):
                                   '-' if p['speedup'] is None else '{:.2f}x'.format(p['speedup'])))
     print('pass' if not found else 'FAIL: ' + '; '.join(found))
     print('wrote runs.csv, summary.csv and peaks.csv in {}'.format(data))
-    write_verdict(base, found)
     return not found
 
 
@@ -852,6 +879,20 @@ def analyze_batching(base):
     steps = sweep_steps(rows, 'batching')
     table = batching_table(steps)
     found = batching_problems(rows, table)
+
+    def owners(problem):
+        m = re.match(r'batch-(off|on) clients-(\d+) run', problem)
+        if m:
+            return [(m.group(1), int(m.group(2)))]
+        m = re.match(r'(\d+) clients: ', problem)
+        if m:
+            return [('off', int(m.group(1))), ('on', int(m.group(1)))]
+        m = re.match(r'at (\d+) clients the slowest', problem)
+        if m:
+            return [('on', int(m.group(1)))]
+        return [None]
+
+    steps = with_verdict(steps, 'batching', [(o, p) for p in found for o in owners(p)])
     data = write_data(base, (('runs.csv', rows), ('summary.csv', steps), ('batching.csv', table)))
 
     print('clients   ops/s off -> on      gain   append p50 ms off -> on   '
@@ -864,14 +905,11 @@ def analyze_batching(base):
     print('pass' if not found else 'FAIL: ' + '; '.join(found))
     print('wrote runs.csv, summary.csv and batching.csv in {}'.format(data))
     rerun = os.path.join(base, 'runs', 'exp4-batch')
-    if os.path.isdir(rerun):
-        print('Experiment 4 with batching:')
-        if not analyze('exp4', base, rerun, 'exp4-batch-'):
-            found.append('the rerun of Experiment 4 with batching fails')
-    else:
-        found.append('no rerun of Experiment 4 with batching')
-    write_verdict(base, found)
-    return not found
+    if not os.path.isdir(rerun):
+        print('FAIL: no rerun of Experiment 4 with batching in {}'.format(rerun))
+        return False
+    print('Experiment 4 with batching:')
+    return analyze('exp4', base, rerun, 'exp4-batch-') and not found
 
 
 def main():
