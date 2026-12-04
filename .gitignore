@@ -12,3 +12,4 @@ experiments/*/runs/
 reruns/
 .venv/
 __pycache__/
+.vscode/
