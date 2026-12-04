@@ -20,8 +20,6 @@ The system gives these guarantees:
 - **Sharding.** Throughput increases with the number of groups.
 - **Batching (optional).** With `--batch`, the leader sends many log entries in one message and writes them with one `fsync`.
 
-The final report, `final-report.pdf`, describes the design, the implementation and the results. The project plan is `plan-report.pdf`.
-
 ## 2. File structure
 
 | Path | Content |
@@ -38,8 +36,6 @@ The final report, `final-report.pdf`, describes the design, the implementation a
 | `requirements.txt` | Python packages for the graphs (matplotlib, installed by `run-experiments.sh`) |
 | `experiments/` | Our results: one folder per experiment, and `hosts.conf` (the machines for a rerun) |
 | `clusters/` | Example cluster files, for one machine (`local-*.txt`) and for Khoury (`khoury-*.txt`) |
-| `final-report.pdf`, `final-report.typ`, `figures/` | Final report, its source and its graphs |
-| `plan-report.pdf`, `plan-report.typ`, `refs.bib` | Project plan and its source |
 
 Each experiment folder, for example `experiments/exp1/`, has:
 

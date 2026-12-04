@@ -6,10 +6,12 @@ logs/
 CLAUDE.md
 results/
 !experiments/*/report.pdf
-!plan-report.pdf
-!final-report.pdf
 experiments/*/runs/
 reruns/
 .venv/
 __pycache__/
 .vscode/
+plan-report.typ
+final-report.typ
+refs.bib
+figures/
