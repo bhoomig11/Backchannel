@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Tests for the history checker in analyze.py. Each history breaks one check."""
 
+import gzip
+import json
 import os
 import sys
+import tempfile
 import unittest
 
 sys.dont_write_bytecode = True
@@ -252,6 +255,36 @@ class SweepTest(unittest.TestCase):
                                    self.steps(3, [100, 800, 820], cpu=0.95))
         self.assertTrue(analyze.sweep_problems(good, busy))
         self.assertTrue(analyze.sweep_problems(good, analyze.sweep_peaks(self.steps(1, [1, 2]))))
+
+    def test_common_span_is_when_every_machine_runs(self):
+        first = [get([P1], 100, 200), get([P1], 300, 900)]
+        second = [get([P1], 150, 250), get([P1], 400, 1000)]
+        self.assertEqual(analyze.common_span([first, second]), (150, 900))
+
+    def test_sweep_row_reads_every_client_log(self):
+        def line(start, end, outcome='ok'):
+            return 'G 0000000000000001 1 7 {} {} {} 1 3\n'.format(start, end, outcome)
+
+        with tempfile.TemporaryDirectory() as folder:
+            def write(name, text, opener=open):
+                with opener(os.path.join(folder, name), 'wt') as f:
+                    f.write(text)
+
+            write('run.json', json.dumps({'status': 'ok', 'duration_s': 10,
+                                          'client_cpu_s': [4.0, 30.0], 'client_cpus': [4, 4]}))
+            write('events.log', '0 workload begin\n13000000 workload end\n')
+            write('workload.log', ''.join(line(t, t + 1000) for t in range(0, 12000000, 100000)))
+            write('workload-1.log.gz', ''.join(line(t, t + 1000, 'failed' if t == 500000 else 'ok')
+                                               for t in range(500000, 12500000, 100000)),
+                  gzip.open)
+            write('workload-10.log.gz', line(600000, 601000) + line(9000000, 9001000), gzip.open)
+            self.assertEqual([os.path.basename(p) for p in analyze.client_logs(folder)],
+                             ['workload.log', 'workload-1.log.gz', 'workload-10.log.gz'])
+            row = analyze.sweep_row(folder)
+        self.assertNotIn('error', row)
+        self.assertEqual((row['client_machines'], row['failed'], row['client_cpu']), (3, 1, 0.75))
+        # The common span is [600000, 9001000]; ops ending from 2.6 s to 9.001 s count.
+        self.assertAlmostEqual(row['ops_per_s'], (65 + 65 + 1) / 6.401, places=3)
 
 
 if __name__ == '__main__':

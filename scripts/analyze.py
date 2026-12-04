@@ -29,8 +29,9 @@ Exits 1 if a variant fails.
 exp5 reads the sweep in results/exp5/g<groups>/clients-<K>/run-<n>/ and writes runs.csv,
 summary.csv (one row per group count and client count) and peaks.csv (one row per group
 count). The peak is the first step that the next step beats by less than 5%. It passes if
-every run is ok with no failed operation, every group count reaches its peak without the
-client machine as the limit, and 3 groups reach 2.5 times the 1-group peak throughput.
+every run is ok with no failed operation, every group count reaches its peak without a busy
+client machine, and 3 groups reach 2.5 times the 1-group peak throughput. A run with several
+client machines has one log for each; throughput counts only the time when all of them run.
 Python 3.6, standard library only.
 """
 
@@ -53,7 +54,7 @@ WARMUP_US = 2000000      # throughput leaves out the first 2 s of the workload
 WINDOW_LIMIT_S = 2.0     # Experiment 1: a leader fault's window must be shorter
 SWEEP_GAIN = 1.05        # Experiment 5: the peak is the first step the next one beats by less
 SPEEDUP_GOAL = 2.5       # Experiment 5: 3 groups must reach this times the 1-group peak
-CLIENT_CPU_LIMIT = 0.9   # Experiment 5: a step at this share of the client CPUs is client-bound
+CLIENT_CPU_LIMIT = 0.6   # Experiment 5: a client machine above this share of its CPUs is busy
 
 CHECKS = {
     1: 'a read is not a prefix of the longest read',
@@ -355,11 +356,14 @@ def leader_changes(logs):
                if re.match(r'term \d+: leader$', x)) - 1
 
 
-def load_metrics(ops, events):
-    """Throughput and latency of the completed operations."""
+def load_metrics(ops, events, span=None):
+    """Throughput and latency of the completed operations. span (begin, end) replaces the
+    workload's begin and end in events."""
     begin = next(e.time for e in events if e.action == 'workload' and e.phase == 'begin')
     end = next((e.time for e in events if e.action == 'workload' and e.phase == 'end'),
                max(op.end for op in ops))
+    if span:
+        begin, end = span
     done = [op for op in ops if op.outcome in ('ok', 'not_found')]
     counted = sum(1 for op in done if begin + WARMUP_US <= op.end <= end)
 
@@ -576,17 +580,33 @@ def analyze(name, base):
     return all(s['passed'] for s in summary)
 
 
+def client_logs(folder):
+    """The workload log of each client machine: workload.log(.gz), then workload-<i>.log.gz."""
+    others = sorted((int(m.group(1)), name) for name in os.listdir(folder)
+                    for m in [re.match(r'workload-(\d+)\.log\.gz$', name)] if m)
+    return [workload_log(folder)] + [os.path.join(folder, name) for _, name in others]
+
+
+def common_span(logs):
+    """From the latest first start to the earliest last end: the time all machines run."""
+    return (max(min(op.start for op in ops) for ops in logs),
+            min(max(op.end for op in ops) for ops in logs))
+
+
 def sweep_row(folder):
-    """One Experiment 5 run: load metrics, failed operations and the client machine's CPU."""
+    """One Experiment 5 run: load metrics, failed operations and the busiest client machine."""
     with open(os.path.join(folder, 'run.json')) as f:
         info = json.load(f)
     row = collections.OrderedDict([('status', info['status'])])
     try:
-        ops = list(read_ops(workload_log(folder)))
-        row.update(load_metrics(ops, load_events(folder)))
+        logs = [list(read_ops(path)) for path in client_logs(folder)]
+        ops = [op for log in logs for op in log]
+        row.update(load_metrics(ops, load_events(folder), common_span(logs)))
         row['failed'] = sum(1 for op in ops if op.outcome == 'failed')
-        row['client_cpu'] = info['client_cpu_s'] / info['duration_s'] / info['driver_cpus']
-    except (OSError, ValueError, KeyError, StopIteration, ZeroDivisionError) as error:
+        row['client_machines'] = len(logs)
+        row['client_cpu'] = max(s / info['duration_s'] / n
+                                for s, n in zip(info['client_cpu_s'], info['client_cpus']))
+    except (OSError, ValueError, KeyError, StopIteration, ZeroDivisionError, TypeError) as error:
         row['error'] = '{}: {}'.format(type(error).__name__, error)
     return row
 
@@ -642,7 +662,7 @@ def sweep_problems(rows, peaks):
             out.append('g{}: still gains 5% at {} clients; add steps with --clients'.format(
                 p['groups'], p['peak_clients']))
         if p['client_cpu'] >= CLIENT_CPU_LIMIT:
-            out.append('g{}: the client machine is at {:.0%} CPU at the peak'.format(
+            out.append('g{}: a client machine is at {:.0%} CPU at the peak'.format(
                 p['groups'], p['client_cpu']))
     by_groups = {p['groups']: p for p in peaks}
     if 1 not in by_groups or 3 not in by_groups:

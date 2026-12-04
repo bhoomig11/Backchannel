@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include <sys/resource.h>
+
 #include "../client/client.h"
 #include "../client/op_log.h"
 #include "../protocol/config.h"
@@ -264,6 +266,11 @@ void print_summary(const Options &options, std::vector<Stats> &all, double secon
                 static_cast<double>(percentile(total.get_us, 0.99)) / 1000);
     std::printf("  retried ops: %ld; largest history read: %zu messages\n", total.retried,
                 total.max_history);
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    double cpu = static_cast<double>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) +
+                 static_cast<double>(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
+    std::printf("  cpu: %.2f s on %u CPUs\n", cpu, std::thread::hardware_concurrency());
 }
 
 bool parse_options(const std::vector<std::string> &args, Options &options, std::string &error) {

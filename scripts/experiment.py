@@ -3,7 +3,8 @@
 
   scripts/experiment.py exp1|exp2|exp3|exp4 --cluster FILE [--runs 5] [--only VARIANT]
                         [--batch] [--overwrite]
-  scripts/experiment.py exp5 --cluster FILE [--clients 1,2,4,8,16,32,64] [--runs 5] ...
+  scripts/experiment.py exp5 --cluster FILE [--clients 1,2,4,...,128] [--client-hosts H1,H2,...]
+                        [--runs 5] ...
 
 A run starts the cluster from a backup with pre-filled channels, runs the workload while
 the experiment's timeline injects faults, heals, takes a final read and stops the cluster.
@@ -12,6 +13,7 @@ Its files go to results/<exp>[-batch]/<variant>/run-<n>/:
   run.json         parameters and outcome
   events.log       one line per fault step: <wall_us> <action> begin|end [key=value ...]
   workload.log.gz  one line per operation (src/client/op_log.h); workload.out, its summary
+                   (workload-<i>.log.gz and workload-<i>.out from client machine i, if more than one)
   final.log        the final read of every channel
   checksums.txt    each server's raft.log checksum after the final read
   driver.log       every command the driver ran, and its output
@@ -19,6 +21,7 @@ Its files go to results/<exp>[-batch]/<variant>/run-<n>/:
 
 Experiment 5 runs once for each cluster file (1, 2 or 3 groups). Each step of its sweep is a
 variant, clients-<K>, in results/exp5[-batch]/g<groups>/. It has no faults and no final read.
+A machine runs at most 32 clients: this one first, then the --client-hosts, over ssh.
 
 Run it on a client machine, not on a server's machine: the workload and the fault times
 then share one clock. It stops any servers of the cluster file that are running.
@@ -31,7 +34,7 @@ import gzip
 import json
 import os
 import re
-import resource
+import shlex
 import shutil
 import socket
 import subprocess
@@ -49,6 +52,11 @@ SCRATCH = os.path.join('/tmp', os.environ.get('USER', 'backchannel'), 'backchann
 
 CLIENTS = 10
 RATE = 20               # operations per second, per client
+CLIENTS_PER_HOST = 32   # more threads on a 4-CPU client machine slow every client down
+PREFILL_CLIENTS = 32
+SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o',
+       'StrictHostKeyChecking=accept-new']
+CPU_LINE = re.compile(r'cpu: ([0-9.]+) s on ([0-9]+) CPUs')
 LEADER_WAIT_S = 10
 IDENTICAL_WAIT_S = 10
 CATCH_UP_S = 1          # after the heal, before the final read
@@ -65,6 +73,25 @@ Load = collections.namedtuple('Load', 'clients rate mix channels duration reader
 
 def wall_us():
     return int(time.time() * 1000000)
+
+
+def is_local(host):
+    return host in ('localhost', '127.0.0.1', socket.gethostname(),
+                    socket.gethostname().split('.')[0])
+
+
+def on_host(host, command):
+    """argv that runs a shell command on host: over ssh, or here if host is this machine."""
+    return ['bash', '-c', command] if is_local(host) else SSH + [host, command]
+
+
+def split_clients(clients, hosts):
+    """The client count of each machine: this one, then hosts, at most CLIENTS_PER_HOST each."""
+    machines = -(-clients // CLIENTS_PER_HOST)
+    if machines > 1 + len(hosts):
+        raise ValueError('{} clients need {} client machines: this one and {} more with '
+                         '--client-hosts'.format(clients, machines, machines - 1))
+    return [clients // machines + (i < clients % machines) for i in range(machines)]
 
 
 class Cluster:
@@ -264,11 +291,12 @@ EXPERIMENTS = {
     ]),
 }
 
-# Experiment 5: a sweep of the client count, with no faults and no rate limit. 300 channels
-# give each of 3 groups about 100. Each step restores the backup, so every step reads
-# histories of the same length.
-SWEEP_CLIENTS = [1, 2, 4, 8, 16, 32, 64]
-SWEEP_CHANNELS = 300
+# Experiment 5: a sweep of the client count, with no faults and no rate limit. Each step
+# restores the backup, so every step starts with histories of the same length. With 3000
+# channels a history grows by about 20% in a run at the highest load, and the busiest of
+# 3 groups gets 34.2% of the keys.
+SWEEP_CLIENTS = [1, 2, 4, 8, 16, 32, 64, 128]
+SWEEP_CHANNELS = 3000
 SWEEP_DURATION = 20
 SWEEP_MESSAGES = 100
 
@@ -285,7 +313,7 @@ def start_from_backup(run, channels, messages):
     run.cluster_sh('stop', env=run.plain_env)
     run.cluster_sh('start', env=run.plain_env)
     run.leaders()
-    run.workload('prefill', '--clients', str(CLIENTS), '--channels', str(channels),
+    run.workload('prefill', '--clients', str(PREFILL_CLIENTS), '--channels', str(channels),
                  '--messages', str(messages), '--log', os.path.join(SCRATCH, 'prefill.log'),
                  env=run.plain_env)
     run.cluster_sh('backup', name)
@@ -339,11 +367,59 @@ def collect(run, folder):
     shutil.move(run.folder, folder)
 
 
-def cpu_seconds(usage):
-    return usage.ru_utime + usage.ru_stime
+def start_workloads(run, load, counts, hosts):
+    """Starts the workload on each client machine. Returns (process, summary path) for each."""
+    started = []
+    for i, clients in enumerate(counts):
+        args = run.cluster.args + [
+            'run', '--clients', str(clients), '--mix', load.mix,
+            '--channels', str(load.channels), '--duration', str(load.duration),
+            '--readers', str(load.readers if i == 0 else 0)]
+        if load.rate:
+            args += ['--rate', str(load.rate)]
+        if load.log_reads:
+            args.append('--log-reads')
+        if i == 0:
+            argv = [WORKLOAD] + args + ['--log', os.path.join(run.folder, 'workload.log')]
+            out_path = os.path.join(run.folder, 'workload.out')
+        else:
+            log = os.path.join(SCRATCH, 'client-{}.log'.format(i))
+            argv = on_host(hosts[i - 1], 'mkdir -p {} && exec {} {}'.format(
+                shlex.quote(SCRATCH), shlex.quote(WORKLOAD),
+                ' '.join(shlex.quote(a) for a in args + ['--log', log])))
+            out_path = os.path.join(run.folder, 'workload-{}.out'.format(i))
+        run.log.write('$ ' + ' '.join(argv) + '\n')
+        with open(out_path, 'w') as out:
+            started.append((subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT),
+                            out_path))
+    run.log.flush()
+    return started
 
 
-def do_run(name, variant, load, final, number, cluster, batch, folder):
+def fetch_client_logs(run, hosts):
+    """Copies the log of each other client machine into the run folder, compressed there."""
+    for i, host in enumerate(hosts, 1):
+        log = os.path.join(SCRATCH, 'client-{}.log'.format(i))
+        with open(os.path.join(run.folder, 'workload-{}.log.gz'.format(i)), 'wb') as out:
+            run.command(on_host(host, 'gzip -1 -c {0} && rm -f {0}'.format(shlex.quote(log))),
+                        stdout=out)
+
+
+def client_cpu(started):
+    """The CPU seconds and CPU count of each client machine, from the workload summaries."""
+    seconds, cpus = [], []
+    for _, out_path in started:
+        with open(out_path) as f:
+            m = CPU_LINE.search(f.read())
+        if not m:
+            raise RunError('no cpu line in {}; run make on every machine'.format(
+                os.path.basename(out_path)))
+        seconds.append(float(m.group(1)))
+        cpus.append(int(m.group(2)))
+    return seconds, cpus
+
+
+def do_run(name, variant, load, final, number, cluster, batch, folder, client_hosts):
     scratch = os.path.join(SCRATCH, 'run')
     shutil.rmtree(scratch, ignore_errors=True)
     os.makedirs(scratch)
@@ -355,43 +431,39 @@ def do_run(name, variant, load, final, number, cluster, batch, folder):
         'server_flags': flags, 'clients': load.clients, 'rate': load.rate or None,
         'mix': load.mix, 'channels': load.channels, 'prefill_messages': variant.messages,
         'duration_s': load.duration, 'log_reads': load.log_reads, 'readers': load.readers,
-        'driver_host': socket.gethostname(), 'driver_cpus': os.cpu_count(),
-        'version': git_version(), 'start_us': wall_us(), 'status': 'interrupted',
+        'driver_host': socket.gethostname(), 'version': git_version(),
+        'start_us': wall_us(), 'status': 'interrupted',
     }
-    workload = None
+    counts = split_clients(load.clients, client_hosts)
+    hosts = client_hosts[:len(counts) - 1]
+    info['client_hosts'] = [socket.gethostname()] + hosts
+    info['clients_per_host'] = counts
+    started = []
     try:
         start_from_backup(run, load.channels, variant.messages)
         run.leaders()
-        argv = [WORKLOAD] + cluster.args + [
-            'run', '--clients', str(load.clients), '--mix', load.mix,
-            '--channels', str(load.channels), '--duration', str(load.duration),
-            '--readers', str(load.readers), '--log', os.path.join(scratch, 'workload.log')]
-        if load.rate:
-            argv += ['--rate', str(load.rate)]
-        if load.log_reads:
-            argv.append('--log-reads')
         info['driver_load_before'] = os.getloadavg()[0]
-        with open(os.path.join(scratch, 'workload.out'), 'w') as out:
-            before = cpu_seconds(resource.getrusage(resource.RUSAGE_CHILDREN))
-            run.event('workload', 'begin')
-            workload = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT)
-            run.start = time.time()
-            variant.timeline(run)
-            if workload.wait() != 0:
-                raise RunError('workload exited with {}'.format(workload.returncode))
-            run.event('workload', 'end')
-            # The CPU of the children reaped meanwhile: the workload and the timeline's commands.
-            info['client_cpu_s'] = round(
-                cpu_seconds(resource.getrusage(resource.RUSAGE_CHILDREN)) - before, 2)
+        run.event('workload', 'begin')
+        started = start_workloads(run, load, counts, hosts)
+        run.start = time.time()
+        variant.timeline(run)
+        codes = [process.wait() for process, _ in started]
+        run.event('workload', 'end')
+        if any(codes):
+            raise RunError('workload exited with {}'.format(', '.join(map(str, codes))))
+        fetch_client_logs(run, hosts)
+        info['client_cpu_s'], info['client_cpus'] = client_cpu(started)
         if final:
             info['identical_logs'] = finish(run, load.channels)
         info['status'] = 'ok'
     except RunError as error:
         info['status'] = 'failed: {}'.format(error)
     finally:
-        if workload and workload.poll() is None:
-            workload.kill()
-            workload.wait()
+        # Killing ssh leaves a remote workload running, but it stops at the end of its duration.
+        for process, _ in started:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
         run.cluster_sh('stop', check=False)
         missing = fetch_server_logs(run)
         if missing and info['status'] == 'ok':
@@ -429,6 +501,8 @@ def main():
     parser.add_argument('--only', help='run only this variant')
     parser.add_argument('--clients', type=client_counts, default=SWEEP_CLIENTS,
                         help='Experiment 5: the client counts of the sweep')
+    parser.add_argument('--client-hosts', default='',
+                        help='more client machines, comma-separated, used after this one')
     parser.add_argument('--batch', action='store_true', help='servers batch (Experiment 6)')
     parser.add_argument('--overwrite', action='store_true', help='replace existing runs')
     args = parser.parse_args()
@@ -456,6 +530,12 @@ def main():
     if not chosen:
         sys.exit('no variant {}; choose from {}'.format(
             args.only, ', '.join(v.name for v, _ in steps)))
+    client_hosts = [h for h in args.client_hosts.split(',') if h]
+    try:
+        for _, load in chosen:
+            split_clients(load.clients, client_hosts)
+    except ValueError as error:
+        sys.exit(str(error))
 
     plan = [(v, load, n, os.path.join(base, v.name, 'run-{}'.format(n)))
             for v, load in chosen for n in range(1, args.runs + 1)]
@@ -468,7 +548,8 @@ def main():
     for variant, load, number, folder in plan:
         print('{} {} run {}/{} ...'.format(args.experiment, variant.name, number, args.runs),
               flush=True)
-        info = do_run(args.experiment, variant, load, final, number, cluster, args.batch, folder)
+        info = do_run(args.experiment, variant, load, final, number, cluster, args.batch, folder,
+                      client_hosts)
         seconds = (info['end_us'] - info['start_us']) / 1e6
         print('  {} in {:.0f} s; identical logs: {}; {}'.format(
             info['status'], seconds, info.get('identical_logs', '-'),
