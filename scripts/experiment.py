@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Runs Experiments 1-5 on a cluster and keeps the files of each run.
+"""Runs Experiments 1-6 on a cluster and keeps the files of each run.
 
   scripts/experiment.py exp1|exp2|exp3|exp4 --cluster FILE [--runs 5] [--only VARIANT]
                         [--batch] [--overwrite]
   scripts/experiment.py exp5 --cluster FILE [--clients 1,2,4,...,128] [--client-hosts H1,H2,...]
                         [--runs 5] ...
+  scripts/experiment.py exp6 --cluster FILE [--clients 1,8,32] [--runs 5] ...
 
 A run starts the cluster from a backup with pre-filled channels, runs the workload while
 the experiment's timeline injects faults, heals, takes a final read and stops the cluster.
@@ -13,7 +14,7 @@ Its files go to results/<exp>[-batch]/<variant>/run-<n>/:
   run.json         parameters and outcome
   events.log       one line per fault step: <wall_us> <action> begin|end [key=value ...]
   workload.log.gz  one line per operation (src/client/op_log.h); workload.out, its summary
-                   (workload-<i>.log.gz and workload-<i>.out from client machine i, if more than one)
+                   (and workload-<i>.log.gz, workload-<i>.out from client machine i, if any)
   final.log        the final read of every channel
   checksums.txt    each server's raft.log checksum after the final read
   driver.log       every command the driver ran, and its output
@@ -22,6 +23,8 @@ Its files go to results/<exp>[-batch]/<variant>/run-<n>/:
 Experiment 5 runs once for each cluster file (1, 2 or 3 groups). Each step of its sweep is a
 variant, clients-<K>, in results/exp5[-batch]/g<groups>/. It has no faults and no final read.
 A machine runs at most 32 clients: this one first, then the --client-hosts, over ssh.
+Experiment 6 runs the same steps on one group with the update-heavy mix, with batching off
+and on: results/exp6/batch-off|batch-on/clients-<K>/.
 
 Run it on a client machine, not on a server's machine: the workload and the fault times
 then share one clock. It stops any servers of the cluster file that are running.
@@ -300,6 +303,11 @@ SWEEP_CHANNELS = 3000
 SWEEP_DURATION = 20
 SWEEP_MESSAGES = 100
 
+# Experiment 6: batching off and on, at low, middle and high load. Half the operations are
+# Appends, the only ones that batching changes. 32 clients fit on one client machine.
+BATCH_CLIENTS = [1, 8, 32]
+BATCH_SETTINGS = [('batch-off', []), ('batch-on', ['--batch'])]
+
 
 def start_from_backup(run, channels, messages):
     """Restores the pre-filled backup, building it first if it is missing or broken."""
@@ -494,16 +502,17 @@ def client_counts(text):
 
 def main():
     parser = argparse.ArgumentParser(description='Run Experiments 1-5 (plan-report.typ).')
-    parser.add_argument('experiment', choices=sorted(EXPERIMENTS) + ['exp5'])
+    parser.add_argument('experiment', choices=sorted(EXPERIMENTS) + ['exp5', 'exp6'])
     parser.add_argument('--cluster', required=True,
                         help='a cluster file: one group for Experiments 1-4')
     parser.add_argument('--runs', type=int, default=5)
     parser.add_argument('--only', help='run only this variant')
-    parser.add_argument('--clients', type=client_counts, default=SWEEP_CLIENTS,
-                        help='Experiment 5: the client counts of the sweep')
+    parser.add_argument('--clients', type=client_counts,
+                        help='Experiments 5 and 6: the client counts of the steps')
     parser.add_argument('--client-hosts', default='',
                         help='more client machines, comma-separated, used after this one')
-    parser.add_argument('--batch', action='store_true', help='servers batch (Experiment 6)')
+    parser.add_argument('--batch', action='store_true',
+                        help='servers batch; results go to results/<exp>-batch/')
     parser.add_argument('--overwrite', action='store_true', help='replace existing runs')
     args = parser.parse_args()
 
@@ -512,14 +521,25 @@ def main():
             sys.exit('{} not found; run make'.format(binary))
     cluster = Cluster(args.cluster)
     base = os.path.join(RESULTS, args.experiment + ('-batch' if args.batch else ''))
+    one_group = len(cluster.groups) == 1 and 0 in cluster.groups
     if args.experiment == 'exp5':
         load = Load(None, 0, 'read', SWEEP_CHANNELS, SWEEP_DURATION, 0, False)
         steps = [(Variant('clients-{}'.format(k), [], SWEEP_MESSAGES, no_faults),
-                  load._replace(clients=k)) for k in args.clients]
+                  load._replace(clients=k)) for k in args.clients or SWEEP_CLIENTS]
         base = os.path.join(base, 'g{}'.format(len(cluster.groups)))
         final = False
+    elif args.experiment == 'exp6':
+        if not one_group:
+            sys.exit('Experiment 6 uses one group: use a cluster file with group 0 only')
+        if args.batch:
+            sys.exit('Experiment 6 runs with batching off and on; leave out --batch')
+        load = Load(None, 0, 'update', SWEEP_CHANNELS, SWEEP_DURATION, 0, False)
+        steps = [(Variant('{}/clients-{}'.format(setting, k), flags, SWEEP_MESSAGES, no_faults),
+                  load._replace(clients=k))
+                 for setting, flags in BATCH_SETTINGS for k in args.clients or BATCH_CLIENTS]
+        final = False
     else:
-        if len(cluster.groups) != 1 or 0 not in cluster.groups:
+        if not one_group:
             sys.exit('Experiments 1-4 use one group: use a cluster file with group 0 only')
         exp = EXPERIMENTS[args.experiment]
         load = Load(CLIENTS, RATE, 'update', exp.channels, exp.duration, exp.readers,

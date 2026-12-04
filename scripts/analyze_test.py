@@ -287,5 +287,38 @@ class SweepTest(unittest.TestCase):
         self.assertAlmostEqual(row['ops_per_s'], (65 + 65 + 1) / 6.401, places=3)
 
 
+class BatchingTest(unittest.TestCase):
+    @staticmethod
+    def rows(setting, clients, throughputs):
+        return [{'batching': setting, 'clients': clients, 'run': i + 1, 'status': 'ok',
+                 'failed': 0, 'ops_per_s': t, 'append_p50_ms': 2.0, 'client_cpu': 0.2}
+                for i, t in enumerate(throughputs)]
+
+    def table(self, off, on):
+        rows = self.rows('off', 1, [500, 510]) + self.rows('on', 1, [490, 505])
+        rows += self.rows('off', 32, off) + self.rows('on', 32, on)
+        return rows, analyze.batching_table(analyze.sweep_steps(rows, 'batching'))
+
+    def test_table_puts_off_and_on_side_by_side(self):
+        _, table = self.table([1000, 1100, 1050], [3000, 2900, 3100])
+        self.assertEqual([t['clients'] for t in table], [1, 32])
+        top = table[-1]
+        self.assertEqual((top['off_ops_per_s'], top['on_ops_per_s']), (1050, 3000))
+        self.assertAlmostEqual(top['gain'], 3000 / 1050)
+        self.assertEqual((top['off_ops_per_s_max'], top['on_ops_per_s_min']), (1100, 2900))
+
+    def test_slowest_on_run_must_beat_fastest_off_run(self):
+        self.assertEqual(analyze.batching_problems(*self.table([1000, 1100], [1200, 1300])), [])
+        self.assertTrue(analyze.batching_problems(*self.table([1000, 1250], [1200, 1300])))
+
+    def test_failed_operations_and_missing_settings(self):
+        rows, table = self.table([1000], [2000])
+        rows[0]['failed'] = 3
+        self.assertTrue(analyze.batching_problems(rows, table))
+        only_off = self.rows('off', 32, [1000])
+        self.assertTrue(analyze.batching_problems(
+            only_off, analyze.batching_table(analyze.sweep_steps(only_off, 'batching'))))
+
+
 if __name__ == '__main__':
     unittest.main()

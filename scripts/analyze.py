@@ -2,7 +2,7 @@
 """Checks and measures the runs that scripts/experiment.py keeps.
 
   scripts/analyze.py check RUN_FOLDER
-  scripts/analyze.py exp1|exp2|exp3|exp4|exp5 [--dir FOLDER]
+  scripts/analyze.py exp1|exp2|exp3|exp4|exp5|exp6 [--dir FOLDER]
 
 check runs the history checker on one run: workload.log.gz and final.log, one line per
 operation (src/client/op_log.h). Every message is a token, <client_id hex>:<seq>. For each
@@ -32,6 +32,11 @@ count). The peak is the first step that the next step beats by less than 5%. It 
 every run is ok with no failed operation, every group count reaches its peak without a busy
 client machine, and 3 groups reach 2.5 times the 1-group peak throughput. A run with several
 client machines has one log for each; throughput counts only the time when all of them run.
+
+exp6 reads results/exp6/batch-off|batch-on/clients-<K>/run-<n>/ and writes runs.csv,
+summary.csv and batching.csv (one row per client count: off and on side by side). It passes
+if every run is ok with no failed operation and no busy client machine, and at the highest
+client count the slowest batch-on run beats the fastest batch-off run.
 Python 3.6, standard library only.
 """
 
@@ -604,23 +609,60 @@ def sweep_row(folder):
         row.update(load_metrics(ops, load_events(folder), common_span(logs)))
         row['failed'] = sum(1 for op in ops if op.outcome == 'failed')
         row['client_machines'] = len(logs)
-        row['client_cpu'] = max(s / info['duration_s'] / n
-                                for s, n in zip(info['client_cpu_s'], info['client_cpus']))
+        seconds, cpus = info['client_cpu_s'], info.get('client_cpus')
+        if cpus is None:  # one client machine, before client_cpus (results/exp5-300-channels)
+            seconds, cpus = [seconds], [info['driver_cpus']]
+        row['client_cpu'] = max(s / info['duration_s'] / n for s, n in zip(seconds, cpus))
     except (OSError, ValueError, KeyError, StopIteration, ZeroDivisionError, TypeError) as error:
         row['error'] = '{}: {}'.format(type(error).__name__, error)
     return row
 
 
-def sweep_steps(rows):
-    """One row per group count and client count, with the median, min and max."""
-    keys = sorted({(r['groups'], r['clients']) for r in rows})
+def sweep_rows(base, folder_pattern, key):
+    """A row for each run in base/<folder>/clients-<K>/run-<n>/. The folder's name, matched by
+    folder_pattern, gives the value of key: the group count, or the batching setting."""
+    if not os.path.isdir(base):
+        sys.exit('no such folder: {}'.format(base))
+    rows = []
+    for name in sorted(os.listdir(base)):
+        m = re.match(folder_pattern, name)
+        if not m or not os.path.isdir(os.path.join(base, name)):
+            continue
+        value = int(m.group(1)) if m.group(1).isdigit() else m.group(1)
+        for variant, number, folder in run_folders(os.path.join(base, name)):
+            c = re.match(r'clients-(\d+)$', variant)
+            if c:
+                row = collections.OrderedDict([(key, value), ('clients', int(c.group(1))),
+                                               ('run', number)])
+                row.update(sweep_row(folder))
+                rows.append(row)
+    if not rows:
+        sys.exit('no runs in {}'.format(base))
+    rows.sort(key=lambda r: (r[key], r['clients'], r['run']))
+    return rows
+
+
+def sweep_steps(rows, key='groups'):
+    """One row per key value (group count, or batching) and client count, with the median,
+    min and max."""
     out = []
-    for groups, clients in keys:
-        mine = [r for r in rows if (r['groups'], r['clients']) == (groups, clients)]
-        row = collections.OrderedDict([('groups', groups), ('clients', clients),
-                                       ('runs', len(mine))])
-        row.update(spread(mine, skip=('run', 'groups', 'clients')))
+    for value, clients in sorted({(r[key], r['clients']) for r in rows}):
+        mine = [r for r in rows if (r[key], r['clients']) == (value, clients)]
+        row = collections.OrderedDict([(key, value), ('clients', clients), ('runs', len(mine))])
+        row.update(spread(mine, skip=('run', key, 'clients')))
         out.append(row)
+    return out
+
+
+def run_problems(rows, label):
+    """A failed run, an error, or a failed operation, for each run."""
+    out = []
+    for r in rows:
+        run = '{} clients-{} run {}'.format(label(r), r['clients'], r['run'])
+        if r['status'] != 'ok' or 'error' in r:
+            out.append('{}: {}'.format(run, r.get('error', r['status'])))
+        elif r['failed']:
+            out.append('{}: {} failed operations'.format(run, r['failed']))
     return out
 
 
@@ -650,13 +692,7 @@ def sweep_peaks(steps):
 
 def sweep_problems(rows, peaks):
     """Why the sweep misses the plan's success criterion; empty if it meets it."""
-    out = []
-    for r in rows:
-        run = 'g{} clients-{} run {}'.format(r['groups'], r['clients'], r['run'])
-        if r['status'] != 'ok' or 'error' in r:
-            out.append('{}: {}'.format(run, r.get('error', r['status'])))
-        elif r['failed']:
-            out.append('{}: {} failed operations'.format(run, r['failed']))
+    out = run_problems(rows, lambda r: 'g{}'.format(r['groups']))
     for p in peaks:
         if not p['reached']:
             out.append('g{}: still gains 5% at {} clients; add steps with --clients'.format(
@@ -674,23 +710,7 @@ def sweep_problems(rows, peaks):
 
 
 def analyze_sweep(base):
-    if not os.path.isdir(base):
-        sys.exit('no such folder: {}'.format(base))
-    rows = []
-    for name in sorted(os.listdir(base)):
-        g = re.match(r'g(\d+)$', name)
-        if not g or not os.path.isdir(os.path.join(base, name)):
-            continue
-        for variant, number, folder in run_folders(os.path.join(base, name)):
-            c = re.match(r'clients-(\d+)$', variant)
-            if c:
-                row = collections.OrderedDict([('groups', int(g.group(1))),
-                                               ('clients', int(c.group(1))), ('run', number)])
-                row.update(sweep_row(folder))
-                rows.append(row)
-    if not rows:
-        sys.exit('no runs in {}'.format(base))
-    rows.sort(key=lambda r: (r['groups'], r['clients'], r['run']))
+    rows = sweep_rows(base, r'g(\d+)$', 'groups')
     steps = sweep_steps(rows)
     peaks = sweep_peaks(steps)
     found = sweep_problems(rows, peaks)
@@ -720,6 +740,65 @@ def analyze_sweep(base):
     return not found
 
 
+def batching_table(steps):
+    """One row per client count with both settings: off and on side by side, and the gain."""
+    out = []
+    for clients in sorted({s['clients'] for s in steps}):
+        by = {s['batching']: s for s in steps
+              if s['clients'] == clients and 'ops_per_s_median' in s}
+        if set(by) != {'off', 'on'}:
+            continue
+        off, on = by['off'], by['on']
+        row = collections.OrderedDict([
+            ('clients', clients), ('off_ops_per_s', off['ops_per_s_median']),
+            ('on_ops_per_s', on['ops_per_s_median']),
+            ('gain', on['ops_per_s_median'] / off['ops_per_s_median']),
+            ('off_ops_per_s_max', off['ops_per_s_max']), ('on_ops_per_s_min', on['ops_per_s_min'])])
+        for key in ('append_p50_ms', 'append_p99_ms', 'get_p50_ms', 'get_p99_ms'):
+            row['off_' + key] = off.get(key + '_median')
+            row['on_' + key] = on.get(key + '_median')
+        row['client_cpu'] = max(off.get('client_cpu_max', 0), on.get('client_cpu_max', 0))
+        out.append(row)
+    return out
+
+
+def batching_problems(rows, table):
+    """Why Experiment 6 misses its success criterion; empty if it meets it."""
+    out = run_problems(rows, lambda r: 'batch-' + r['batching'])
+    for t in table:
+        if t['client_cpu'] >= CLIENT_CPU_LIMIT:
+            out.append('{} clients: a client machine is at {:.0%} CPU'.format(
+                t['clients'], t['client_cpu']))
+    if not table:
+        out.append('no client count has runs with batching both off and on')
+    elif table[-1]['on_ops_per_s_min'] <= table[-1]['off_ops_per_s_max']:
+        top = table[-1]
+        out.append('at {} clients the slowest batch-on run ({:.0f} ops/s) does not beat the '
+                   'fastest batch-off run ({:.0f} ops/s)'.format(
+                       top['clients'], top['on_ops_per_s_min'], top['off_ops_per_s_max']))
+    return out
+
+
+def analyze_batching(base):
+    rows = sweep_rows(base, r'batch-(off|on)$', 'batching')
+    steps = sweep_steps(rows, 'batching')
+    table = batching_table(steps)
+    found = batching_problems(rows, table)
+    for name, data in (('runs.csv', rows), ('summary.csv', steps), ('batching.csv', table)):
+        write_csv(os.path.join(base, name), data)
+
+    print('clients   ops/s off -> on      gain   append p50 ms off -> on   '
+          'append p99 ms off -> on')
+    for t in table:
+        line = '{:>7} {:>9.0f} -> {:<9.0f} {:>5.2f}x {:>10.2f} -> {:<10.2f} {:>9.2f} -> {:<.2f}'
+        print(line.format(t['clients'], t['off_ops_per_s'], t['on_ops_per_s'], t['gain'],
+                          t['off_append_p50_ms'], t['on_append_p50_ms'], t['off_append_p99_ms'],
+                          t['on_append_p99_ms']))
+    print('pass' if not found else 'FAIL: ' + '; '.join(found))
+    print('wrote runs.csv, summary.csv and batching.csv in {}'.format(base))
+    return not found
+
+
 def main():
     parser = argparse.ArgumentParser(description='Check and measure experiment runs.')
     commands = parser.add_subparsers(dest='command')
@@ -731,10 +810,14 @@ def main():
         exp.add_argument('--dir', help='the experiment folder (default: results/{})'.format(name))
     sweep = commands.add_parser('exp5', help='measure the Experiment 5 sweep')
     sweep.add_argument('--dir', help='the experiment folder (default: results/exp5)')
+    batching = commands.add_parser('exp6', help='measure Experiment 6, batching off and on')
+    batching.add_argument('--dir', help='the experiment folder (default: results/exp6)')
     args = parser.parse_args()
 
     if args.command == 'exp5':
         sys.exit(0 if analyze_sweep(args.dir or os.path.join(RESULTS, 'exp5')) else 1)
+    if args.command == 'exp6':
+        sys.exit(0 if analyze_batching(args.dir or os.path.join(RESULTS, 'exp6')) else 1)
     if args.command != 'check':
         sys.exit(0 if analyze(args.command, args.dir or os.path.join(RESULTS, args.command))
                  else 1)
