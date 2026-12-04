@@ -1,11 +1,12 @@
-# 3 group(s) on Khoury, one server per machine (Evaluation → Setup). Clients run on 2 other machines.
-# Placeholder hosts: edit to machines you can reach; check each with: df -hT /tmp ~
+# 3 group(s) on Khoury, one server per machine (Evaluation -> Setup).
+# Run the driver on linux-081. Experiment 5 also runs clients on linux-082, 083 and 084 (--client-hosts).
+# linux-075 is left out: other users work there. Checked 2026-12-03: 4 CPUs, /tmp on xfs.
 0:0:linux-071.khoury.northeastern.edu:17000
 1:0:linux-072.khoury.northeastern.edu:17001
 2:0:linux-073.khoury.northeastern.edu:17002
 3:1:linux-074.khoury.northeastern.edu:17003
-4:1:linux-075.khoury.northeastern.edu:17004
-5:1:linux-076.khoury.northeastern.edu:17005
-6:2:linux-077.khoury.northeastern.edu:17006
-7:2:linux-078.khoury.northeastern.edu:17007
-8:2:linux-079.khoury.northeastern.edu:17008
+4:1:linux-076.khoury.northeastern.edu:17004
+5:1:linux-077.khoury.northeastern.edu:17005
+6:2:linux-078.khoury.northeastern.edu:17006
+7:2:linux-079.khoury.northeastern.edu:17007
+8:2:linux-080.khoury.northeastern.edu:17008

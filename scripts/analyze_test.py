@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Tests for the history checker in analyze.py. Each history breaks one check."""
 
+import gzip
+import json
 import os
 import sys
+import tempfile
 import unittest
 
 sys.dont_write_bytecode = True
@@ -219,6 +222,102 @@ class ProblemsTest(unittest.TestCase):
                                           [self.row(stale_reads=9, violations=12)]), [])
         self.assertTrue(analyze.problems('exp4', 'unsafe-reads', [self.row()]))
         self.assertTrue(analyze.problems('exp3', 'no-dedup', [self.row(extra_copies=5, lost=1)]))
+
+
+class SweepTest(unittest.TestCase):
+    @staticmethod
+    def steps(groups, throughputs, cpu=0.3):
+        return [{'groups': groups, 'clients': 2 ** i, 'ops_per_s_median': t,
+                 'get_p50_ms_median': 1.0, 'client_cpu_max': cpu}
+                for i, t in enumerate(throughputs)]
+
+    def test_peak_is_the_first_step_the_next_beats_by_under_5_percent(self):
+        steps = self.steps(1, [100, 190, 300, 310, 400]) + self.steps(3, [100, 280, 800, 830])
+        g1, g3 = analyze.sweep_peaks(steps)
+        self.assertEqual((g1['peak_clients'], g1['ops_per_s'], g1['reached']), (4, 300, True))
+        self.assertEqual(g1['max_ops_per_s'], 400)
+        self.assertEqual((g3['peak_clients'], g3['ops_per_s']), (4, 800))
+        self.assertAlmostEqual(g3['speedup'], 800 / 300)
+
+    def test_peak_not_reached_when_every_step_gains(self):
+        peak, = analyze.sweep_peaks(self.steps(1, [100, 200, 400]))
+        self.assertEqual((peak['peak_clients'], peak['reached']), (4, False))
+
+    def test_problems(self):
+        good = [{'groups': 1, 'clients': 1, 'run': 1, 'status': 'ok', 'failed': 0}]
+        peaks = analyze.sweep_peaks(self.steps(1, [100, 300, 310]) + self.steps(3, [100, 800, 820]))
+        self.assertEqual(analyze.sweep_problems(good, peaks), [])
+        self.assertTrue(analyze.sweep_problems([dict(good[0], failed=2)], peaks))
+        self.assertTrue(analyze.sweep_problems([dict(good[0], status='failed: x')], peaks))
+        low = analyze.sweep_peaks(self.steps(1, [100, 300, 310]) + self.steps(3, [100, 700, 710]))
+        self.assertTrue(analyze.sweep_problems(good, low))
+        busy = analyze.sweep_peaks(self.steps(1, [100, 300, 310]) +
+                                   self.steps(3, [100, 800, 820], cpu=0.95))
+        self.assertTrue(analyze.sweep_problems(good, busy))
+        self.assertTrue(analyze.sweep_problems(good, analyze.sweep_peaks(self.steps(1, [1, 2]))))
+
+    def test_common_span_is_when_every_machine_runs(self):
+        first = [get([P1], 100, 200), get([P1], 300, 900)]
+        second = [get([P1], 150, 250), get([P1], 400, 1000)]
+        self.assertEqual(analyze.common_span([first, second]), (150, 900))
+
+    def test_sweep_row_reads_every_client_log(self):
+        def line(start, end, outcome='ok'):
+            return 'G 0000000000000001 1 7 {} {} {} 1 3\n'.format(start, end, outcome)
+
+        with tempfile.TemporaryDirectory() as folder:
+            def write(name, text, opener=open):
+                with opener(os.path.join(folder, name), 'wt') as f:
+                    f.write(text)
+
+            write('run.json', json.dumps({'status': 'ok', 'duration_s': 10,
+                                          'client_cpu_s': [4.0, 30.0], 'client_cpus': [4, 4]}))
+            write('events.log', '0 workload begin\n13000000 workload end\n')
+            write('workload.log', ''.join(line(t, t + 1000) for t in range(0, 12000000, 100000)))
+            write('workload-1.log.gz', ''.join(line(t, t + 1000, 'failed' if t == 500000 else 'ok')
+                                               for t in range(500000, 12500000, 100000)),
+                  gzip.open)
+            write('workload-10.log.gz', line(600000, 601000) + line(9000000, 9001000), gzip.open)
+            self.assertEqual([os.path.basename(p) for p in analyze.client_logs(folder)],
+                             ['workload.log', 'workload-1.log.gz', 'workload-10.log.gz'])
+            row = analyze.sweep_row(folder)
+        self.assertNotIn('error', row)
+        self.assertEqual((row['client_machines'], row['failed'], row['client_cpu']), (3, 1, 0.75))
+        # The common span is [600000, 9001000]; ops ending from 2.6 s to 9.001 s count.
+        self.assertAlmostEqual(row['ops_per_s'], (65 + 65 + 1) / 6.401, places=3)
+
+
+class BatchingTest(unittest.TestCase):
+    @staticmethod
+    def rows(setting, clients, throughputs):
+        return [{'batching': setting, 'clients': clients, 'run': i + 1, 'status': 'ok',
+                 'failed': 0, 'ops_per_s': t, 'append_p50_ms': 2.0, 'client_cpu': 0.2}
+                for i, t in enumerate(throughputs)]
+
+    def table(self, off, on):
+        rows = self.rows('off', 1, [500, 510]) + self.rows('on', 1, [490, 505])
+        rows += self.rows('off', 32, off) + self.rows('on', 32, on)
+        return rows, analyze.batching_table(analyze.sweep_steps(rows, 'batching'))
+
+    def test_table_puts_off_and_on_side_by_side(self):
+        _, table = self.table([1000, 1100, 1050], [3000, 2900, 3100])
+        self.assertEqual([t['clients'] for t in table], [1, 32])
+        top = table[-1]
+        self.assertEqual((top['off_ops_per_s'], top['on_ops_per_s']), (1050, 3000))
+        self.assertAlmostEqual(top['gain'], 3000 / 1050)
+        self.assertEqual((top['off_ops_per_s_max'], top['on_ops_per_s_min']), (1100, 2900))
+
+    def test_slowest_on_run_must_beat_fastest_off_run(self):
+        self.assertEqual(analyze.batching_problems(*self.table([1000, 1100], [1200, 1300])), [])
+        self.assertTrue(analyze.batching_problems(*self.table([1000, 1250], [1200, 1300])))
+
+    def test_failed_operations_and_missing_settings(self):
+        rows, table = self.table([1000], [2000])
+        rows[0]['failed'] = 3
+        self.assertTrue(analyze.batching_problems(rows, table))
+        only_off = self.rows('off', 32, [1000])
+        self.assertTrue(analyze.batching_problems(
+            only_off, analyze.batching_table(analyze.sweep_steps(only_off, 'batching'))))
 
 
 if __name__ == '__main__':

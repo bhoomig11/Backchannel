@@ -2,7 +2,7 @@
 """Checks and measures the runs that scripts/experiment.py keeps.
 
   scripts/analyze.py check RUN_FOLDER
-  scripts/analyze.py exp1|exp2|exp3|exp4 [--dir FOLDER]
+  scripts/analyze.py exp1|exp2|exp3|exp4|exp5|exp6 [--dir FOLDER]
 
 check runs the history checker on one run: workload.log.gz and final.log, one line per
 operation (src/client/op_log.h). Every message is a token, <client_id hex>:<seq>. For each
@@ -24,7 +24,20 @@ exp1..exp4 measure every run of an experiment (default folder: results/<exp>) an
 runs.csv (one row per run) and summary.csv (one row per variant: median, min and max of each
 metric, and whether every run meets the plan's success criterion). Every time comes from one
 clock: windows from the client log, restart and election times from one server's own log.
-Exits 1 if a variant fails. Python 3.6, standard library only.
+Exits 1 if a variant fails.
+
+exp5 reads the sweep in results/exp5/g<groups>/clients-<K>/run-<n>/ and writes runs.csv,
+summary.csv (one row per group count and client count) and peaks.csv (one row per group
+count). The peak is the first step that the next step beats by less than 5%. It passes if
+every run is ok with no failed operation, every group count reaches its peak without a busy
+client machine, and 3 groups reach 2.5 times the 1-group peak throughput. A run with several
+client machines has one log for each; throughput counts only the time when all of them run.
+
+exp6 reads results/exp6/batch-off|batch-on/clients-<K>/run-<n>/ and writes runs.csv,
+summary.csv and batching.csv (one row per client count: off and on side by side). It passes
+if every run is ok with no failed operation and no busy client machine, and at the highest
+client count the slowest batch-on run beats the fastest batch-off run.
+Python 3.6, standard library only.
 """
 
 import argparse
@@ -44,6 +57,9 @@ MAX_EXAMPLES = 5
 RESULTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'results')
 WARMUP_US = 2000000      # throughput leaves out the first 2 s of the workload
 WINDOW_LIMIT_S = 2.0     # Experiment 1: a leader fault's window must be shorter
+SWEEP_GAIN = 1.05        # Experiment 5: the peak is the first step the next one beats by less
+SPEEDUP_GOAL = 2.5       # Experiment 5: 3 groups must reach this times the 1-group peak
+CLIENT_CPU_LIMIT = 0.6   # Experiment 5: a client machine above this share of its CPUs is busy
 
 CHECKS = {
     1: 'a read is not a prefix of the longest read',
@@ -92,12 +108,15 @@ def read_ops(path):
                 raise ValueError('{}:{}: {}'.format(path, number, error))
 
 
+def workload_log(folder):
+    log = os.path.join(folder, 'workload.log.gz')
+    return log if os.path.exists(log) else os.path.join(folder, 'workload.log')
+
+
 def load_history(folder):
     """The run's operations, and its final reads."""
-    log = os.path.join(folder, 'workload.log.gz')
-    if not os.path.exists(log):
-        log = os.path.join(folder, 'workload.log')
-    return list(read_ops(log)), list(read_ops(os.path.join(folder, 'final.log')))
+    return (list(read_ops(workload_log(folder))),
+            list(read_ops(os.path.join(folder, 'final.log'))))
 
 
 def is_checked_read(op):
@@ -342,14 +361,16 @@ def leader_changes(logs):
                if re.match(r'term \d+: leader$', x)) - 1
 
 
-def common_metrics(ops, finals, report, events):
+def load_metrics(ops, events, span=None):
+    """Throughput and latency of the completed operations. span (begin, end) replaces the
+    workload's begin and end in events."""
     begin = next(e.time for e in events if e.action == 'workload' and e.phase == 'begin')
     end = next((e.time for e in events if e.action == 'workload' and e.phase == 'end'),
                max(op.end for op in ops))
+    if span:
+        begin, end = span
     done = [op for op in ops if op.outcome in ('ok', 'not_found')]
     counted = sum(1 for op in done if begin + WARMUP_US <= op.end <= end)
-    held = collections.Counter(t for f in finals if is_checked_read(f) for t in f.tokens)
-    acked = [op for op in ops if op.kind == 'A' and op.outcome == 'ok']
 
     def ms(kind):
         return [(op.end - op.start) / 1e3 for op in done if op.kind == kind]
@@ -361,11 +382,20 @@ def common_metrics(ops, finals, report, events):
         ('get_p50_ms', percentile(ms('G'), 0.50)),
         ('get_p99_ms', percentile(ms('G'), 0.99)),
         ('appends_unknown', sum(1 for op in ops if op.kind == 'A' and op.outcome == 'unknown')),
+    ])
+
+
+def common_metrics(ops, finals, report, events):
+    held = collections.Counter(t for f in finals if is_checked_read(f) for t in f.tokens)
+    acked = [op for op in ops if op.kind == 'A' and op.outcome == 'ok']
+    out = load_metrics(ops, events)
+    out.update([
         ('violations', len(report.violations)),
         ('lost', sum(1 for op in acked if op.token not in held)),
         ('duplicated', sum(1 for n in held.values() if n > 1)),
         ('extra_copies', sum(n - 1 for n in held.values() if n > 1)),
     ])
+    return out
 
 
 def exp1_metrics(ops, events, logs, report):
@@ -474,6 +504,18 @@ def is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def spread(rows, skip=('run',)):
+    """The median, min and max of each number in rows."""
+    out = collections.OrderedDict()
+    for key in columns(rows):
+        values = [r[key] for r in rows if is_number(r.get(key))]
+        if values and key not in skip:
+            out[key + '_median'] = statistics.median(values)
+            out[key + '_min'] = min(values)
+            out[key + '_max'] = max(values)
+    return out
+
+
 def summarize(name, rows):
     """One row per variant: runs, passed, problems, and median/min/max of each number."""
     out = []
@@ -482,12 +524,7 @@ def summarize(name, rows):
         found = problems(name, variant, mine)
         row = collections.OrderedDict([('variant', variant), ('runs', len(mine)),
                                        ('passed', not found), ('problems', '; '.join(found))])
-        for key in columns(mine):
-            values = [r[key] for r in mine if is_number(r.get(key))]
-            if values and key != 'run':
-                row[key + '_median'] = statistics.median(values)
-                row[key + '_min'] = min(values)
-                row[key + '_max'] = max(values)
+        row.update(spread(mine))
         out.append(row)
     return out
 
@@ -548,6 +585,220 @@ def analyze(name, base):
     return all(s['passed'] for s in summary)
 
 
+def client_logs(folder):
+    """The workload log of each client machine: workload.log(.gz), then workload-<i>.log.gz."""
+    others = sorted((int(m.group(1)), name) for name in os.listdir(folder)
+                    for m in [re.match(r'workload-(\d+)\.log\.gz$', name)] if m)
+    return [workload_log(folder)] + [os.path.join(folder, name) for _, name in others]
+
+
+def common_span(logs):
+    """From the latest first start to the earliest last end: the time all machines run."""
+    return (max(min(op.start for op in ops) for ops in logs),
+            min(max(op.end for op in ops) for ops in logs))
+
+
+def sweep_row(folder):
+    """One Experiment 5 run: load metrics, failed operations and the busiest client machine."""
+    with open(os.path.join(folder, 'run.json')) as f:
+        info = json.load(f)
+    row = collections.OrderedDict([('status', info['status'])])
+    try:
+        logs = [list(read_ops(path)) for path in client_logs(folder)]
+        ops = [op for log in logs for op in log]
+        row.update(load_metrics(ops, load_events(folder), common_span(logs)))
+        row['failed'] = sum(1 for op in ops if op.outcome == 'failed')
+        row['client_machines'] = len(logs)
+        seconds, cpus = info['client_cpu_s'], info.get('client_cpus')
+        if cpus is None:  # one client machine, before client_cpus (results/exp5-300-channels)
+            seconds, cpus = [seconds], [info['driver_cpus']]
+        row['client_cpu'] = max(s / info['duration_s'] / n for s, n in zip(seconds, cpus))
+    except (OSError, ValueError, KeyError, StopIteration, ZeroDivisionError, TypeError) as error:
+        row['error'] = '{}: {}'.format(type(error).__name__, error)
+    return row
+
+
+def sweep_rows(base, folder_pattern, key):
+    """A row for each run in base/<folder>/clients-<K>/run-<n>/. The folder's name, matched by
+    folder_pattern, gives the value of key: the group count, or the batching setting."""
+    if not os.path.isdir(base):
+        sys.exit('no such folder: {}'.format(base))
+    rows = []
+    for name in sorted(os.listdir(base)):
+        m = re.match(folder_pattern, name)
+        if not m or not os.path.isdir(os.path.join(base, name)):
+            continue
+        value = int(m.group(1)) if m.group(1).isdigit() else m.group(1)
+        for variant, number, folder in run_folders(os.path.join(base, name)):
+            c = re.match(r'clients-(\d+)$', variant)
+            if c:
+                row = collections.OrderedDict([(key, value), ('clients', int(c.group(1))),
+                                               ('run', number)])
+                row.update(sweep_row(folder))
+                rows.append(row)
+    if not rows:
+        sys.exit('no runs in {}'.format(base))
+    rows.sort(key=lambda r: (r[key], r['clients'], r['run']))
+    return rows
+
+
+def sweep_steps(rows, key='groups'):
+    """One row per key value (group count, or batching) and client count, with the median,
+    min and max."""
+    out = []
+    for value, clients in sorted({(r[key], r['clients']) for r in rows}):
+        mine = [r for r in rows if (r[key], r['clients']) == (value, clients)]
+        row = collections.OrderedDict([(key, value), ('clients', clients), ('runs', len(mine))])
+        row.update(spread(mine, skip=('run', key, 'clients')))
+        out.append(row)
+    return out
+
+
+def run_problems(rows, label):
+    """A failed run, an error, or a failed operation, for each run."""
+    out = []
+    for r in rows:
+        run = '{} clients-{} run {}'.format(label(r), r['clients'], r['run'])
+        if r['status'] != 'ok' or 'error' in r:
+            out.append('{}: {}'.format(run, r.get('error', r['status'])))
+        elif r['failed']:
+            out.append('{}: {} failed operations'.format(run, r['failed']))
+    return out
+
+
+def sweep_peaks(steps):
+    """One row per group count: the first step that the next step beats by less than 5%."""
+    out = []
+    for groups in sorted({s['groups'] for s in steps}):
+        mine = [s for s in steps if s['groups'] == groups and 'ops_per_s_median' in s]
+        if not mine:
+            continue
+        for i, step in enumerate(mine):
+            after = mine[i + 1] if i + 1 < len(mine) else None
+            if after is None or after['ops_per_s_median'] < SWEEP_GAIN * step['ops_per_s_median']:
+                break
+        row = collections.OrderedDict([('groups', groups), ('peak_clients', step['clients']),
+                                       ('reached', after is not None)])
+        for key in ('ops_per_s', 'get_p50_ms', 'get_p99_ms', 'append_p50_ms', 'append_p99_ms'):
+            row[key] = step.get(key + '_median')
+        row['client_cpu'] = max(s.get('client_cpu_max', 0) for s in (step, after) if s)
+        row['max_ops_per_s'] = max(s['ops_per_s_median'] for s in mine)
+        out.append(row)
+    base = next((p['ops_per_s'] for p in out if p['groups'] == 1), None)
+    for p in out:
+        p['speedup'] = p['ops_per_s'] / base if base else None
+    return out
+
+
+def sweep_problems(rows, peaks):
+    """Why the sweep misses the plan's success criterion; empty if it meets it."""
+    out = run_problems(rows, lambda r: 'g{}'.format(r['groups']))
+    for p in peaks:
+        if not p['reached']:
+            out.append('g{}: still gains 5% at {} clients; add steps with --clients'.format(
+                p['groups'], p['peak_clients']))
+        if p['client_cpu'] >= CLIENT_CPU_LIMIT:
+            out.append('g{}: a client machine is at {:.0%} CPU at the peak'.format(
+                p['groups'], p['client_cpu']))
+    by_groups = {p['groups']: p for p in peaks}
+    if 1 not in by_groups or 3 not in by_groups:
+        out.append('the sweep needs g1 and g3')
+    elif by_groups[3]['speedup'] < SPEEDUP_GOAL:
+        out.append('3 groups reach {:.2f}x the 1-group peak, under {}x'.format(
+            by_groups[3]['speedup'], SPEEDUP_GOAL))
+    return out
+
+
+def analyze_sweep(base):
+    rows = sweep_rows(base, r'g(\d+)$', 'groups')
+    steps = sweep_steps(rows)
+    peaks = sweep_peaks(steps)
+    found = sweep_problems(rows, peaks)
+    for name, table in (('runs.csv', rows), ('summary.csv', steps), ('peaks.csv', peaks)):
+        write_csv(os.path.join(base, name), table)
+
+    print('groups clients      ops/s [min, max]       get p50/p99 ms  append p50/p99 ms  '
+          'failed  client cpu')
+    for s in steps:
+        if 'ops_per_s_median' not in s:
+            print('{:>6} {:>7}  no data'.format(s['groups'], s['clients']))
+            continue
+        print('{:>6} {:>7} {:>9.0f} [{:.0f}, {:.0f}] {:>7.2f} / {:<7.2f} {:>7.2f} / {:<7.2f} '
+              '{:>6} {:>8.0%}'.format(
+                  s['groups'], s['clients'], s['ops_per_s_median'], s['ops_per_s_min'],
+                  s['ops_per_s_max'], s.get('get_p50_ms_median', 0), s.get('get_p99_ms_median', 0),
+                  s.get('append_p50_ms_median', 0), s.get('append_p99_ms_median', 0),
+                  s.get('failed_max', 0), s.get('client_cpu_max', 0)))
+    for p in peaks:
+        print('g{}: peak {:.0f} ops/s at {} clients{}; get p50 {:.2f} ms, p99 {:.2f} ms; '
+              'speedup {}'.format(p['groups'], p['ops_per_s'], p['peak_clients'],
+                                  '' if p['reached'] else ' (not reached)', p['get_p50_ms'] or 0,
+                                  p['get_p99_ms'] or 0,
+                                  '-' if p['speedup'] is None else '{:.2f}x'.format(p['speedup'])))
+    print('pass' if not found else 'FAIL: ' + '; '.join(found))
+    print('wrote runs.csv, summary.csv and peaks.csv in {}'.format(base))
+    return not found
+
+
+def batching_table(steps):
+    """One row per client count with both settings: off and on side by side, and the gain."""
+    out = []
+    for clients in sorted({s['clients'] for s in steps}):
+        by = {s['batching']: s for s in steps
+              if s['clients'] == clients and 'ops_per_s_median' in s}
+        if set(by) != {'off', 'on'}:
+            continue
+        off, on = by['off'], by['on']
+        row = collections.OrderedDict([
+            ('clients', clients), ('off_ops_per_s', off['ops_per_s_median']),
+            ('on_ops_per_s', on['ops_per_s_median']),
+            ('gain', on['ops_per_s_median'] / off['ops_per_s_median']),
+            ('off_ops_per_s_max', off['ops_per_s_max']), ('on_ops_per_s_min', on['ops_per_s_min'])])
+        for key in ('append_p50_ms', 'append_p99_ms', 'get_p50_ms', 'get_p99_ms'):
+            row['off_' + key] = off.get(key + '_median')
+            row['on_' + key] = on.get(key + '_median')
+        row['client_cpu'] = max(off.get('client_cpu_max', 0), on.get('client_cpu_max', 0))
+        out.append(row)
+    return out
+
+
+def batching_problems(rows, table):
+    """Why Experiment 6 misses its success criterion; empty if it meets it."""
+    out = run_problems(rows, lambda r: 'batch-' + r['batching'])
+    for t in table:
+        if t['client_cpu'] >= CLIENT_CPU_LIMIT:
+            out.append('{} clients: a client machine is at {:.0%} CPU'.format(
+                t['clients'], t['client_cpu']))
+    if not table:
+        out.append('no client count has runs with batching both off and on')
+    elif table[-1]['on_ops_per_s_min'] <= table[-1]['off_ops_per_s_max']:
+        top = table[-1]
+        out.append('at {} clients the slowest batch-on run ({:.0f} ops/s) does not beat the '
+                   'fastest batch-off run ({:.0f} ops/s)'.format(
+                       top['clients'], top['on_ops_per_s_min'], top['off_ops_per_s_max']))
+    return out
+
+
+def analyze_batching(base):
+    rows = sweep_rows(base, r'batch-(off|on)$', 'batching')
+    steps = sweep_steps(rows, 'batching')
+    table = batching_table(steps)
+    found = batching_problems(rows, table)
+    for name, data in (('runs.csv', rows), ('summary.csv', steps), ('batching.csv', table)):
+        write_csv(os.path.join(base, name), data)
+
+    print('clients   ops/s off -> on      gain   append p50 ms off -> on   '
+          'append p99 ms off -> on')
+    for t in table:
+        line = '{:>7} {:>9.0f} -> {:<9.0f} {:>5.2f}x {:>10.2f} -> {:<10.2f} {:>9.2f} -> {:<.2f}'
+        print(line.format(t['clients'], t['off_ops_per_s'], t['on_ops_per_s'], t['gain'],
+                          t['off_append_p50_ms'], t['on_append_p50_ms'], t['off_append_p99_ms'],
+                          t['on_append_p99_ms']))
+    print('pass' if not found else 'FAIL: ' + '; '.join(found))
+    print('wrote runs.csv, summary.csv and batching.csv in {}'.format(base))
+    return not found
+
+
 def main():
     parser = argparse.ArgumentParser(description='Check and measure experiment runs.')
     commands = parser.add_subparsers(dest='command')
@@ -557,8 +808,16 @@ def main():
     for name in sorted(METRICS):
         exp = commands.add_parser(name, help='measure every run of ' + name)
         exp.add_argument('--dir', help='the experiment folder (default: results/{})'.format(name))
+    sweep = commands.add_parser('exp5', help='measure the Experiment 5 sweep')
+    sweep.add_argument('--dir', help='the experiment folder (default: results/exp5)')
+    batching = commands.add_parser('exp6', help='measure Experiment 6, batching off and on')
+    batching.add_argument('--dir', help='the experiment folder (default: results/exp6)')
     args = parser.parse_args()
 
+    if args.command == 'exp5':
+        sys.exit(0 if analyze_sweep(args.dir or os.path.join(RESULTS, 'exp5')) else 1)
+    if args.command == 'exp6':
+        sys.exit(0 if analyze_batching(args.dir or os.path.join(RESULTS, 'exp6')) else 1)
     if args.command != 'check':
         sys.exit(0 if analyze(args.command, args.dir or os.path.join(RESULTS, args.command))
                  else 1)
