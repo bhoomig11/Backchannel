@@ -36,6 +36,7 @@ The system gives these guarantees:
 | `requirements.txt` | Python packages for the graphs (matplotlib, installed by `run-experiments.sh`) |
 | `experiments/` | Our results: one folder per experiment, and `hosts.conf` (the machines for a rerun) |
 | `clusters/` | Example cluster files, for one machine (`local-*.txt`) and for Khoury (`khoury-*.txt`) |
+| `final-report.typ`, `figures/`, `refs.bib` | Source of the final report (Typst), its graphs and its references |
 
 Each experiment folder, for example `experiments/exp1/`, has:
 
