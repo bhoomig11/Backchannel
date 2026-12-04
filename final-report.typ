@@ -1,5 +1,5 @@
 // Final report. Build: typst compile final-report.typ (from the repo root).
-// The figures in figures/ come from results/ (see the TODO in "Evaluation").
+// The figures in figures/ were drawn from our results in experiments/.
 
 #import "@preview/cetz:0.5.3"
 
@@ -67,157 +67,109 @@
 
 = Overview
 
-The robot business runs every factory around the clock, and the crews coordinate over an
-in-house chat app. All of the app's messages lived on a single storage server, which could not
-keep up at shift handover and took every production line's chat down when it crashed.
-Backchannel replaces it: a key-value store, sharded across groups of servers, each group
-replicated with Raft @raft.
-
-- Each chat channel is one key. `Append` adds one message to the channel's history, and `Get`
-  returns the whole history.
-- Keys are spread across a fixed set of shard groups by a hash. Each group has 3 servers.
-- Each group runs its own Raft instance. There is no central master: a follower redirects a
-  request to its leader.
-- A client library, linked into each chat server, hides the shard layout, numbers requests and
-  retries them.
-
-We built the whole system in C++17 (about 4,000 lines in `src/`), plus a workload client, a fault
-tool, an experiment driver and a history checker. All six planned experiments ran on the Khoury
-Linux cluster, 5 times each. Every correctness goal is met. Sharding scales, but 3 groups reach
-2.32#sym.times the throughput of one group, under the 2.5#sym.times target
-(@sec-exp5).
+Backchannel is the storage layer of an in-house chat app: a key-value store in which each chat
+channel is one key. A hash splits the keys across shard groups of 3 servers, and each group
+replicates its keys with Raft @raft, so the store survives crashes and keeps every history
+consistent. We built it in C++17 and tested it on the Khoury Linux cluster. Every correctness goal
+is met; 3 groups reach 2.32#sym.times the throughput of one, under our 2.5#sym.times target.
 
 = Goals <sec-goals>
 
-#todo[Check these goals against the plan and adjust the wording if needed.]
-
-The primary goals let the chat app use Backchannel as if it were one storage server, without
-that server's limits. @sec-eval tests each goal with one experiment, in the same order.
-
-- *Replication and failover.* Each group keeps serving while a majority of its 3 replicas is
-  up, and a leader failure pauses its clients for about one request timeout.
-- *Crash recovery.* A crashed server restarts from its persisted log and catches up with its
-  group, and no acknowledged write is lost, even if all 3 replicas crash at once.
-- *Exactly-once writes.* A request retried after a timeout takes effect only once, even if the
-  server applied it and only the reply was lost.
-- *Linearizable operations.* Every operation acts as if run one at a time on a single copy, even
-  across leader changes.
-- *Sharding.* Throughput grows with the number of shard groups.
-- *Batching (stretch goal).* The leader sends several log entries per replication round and
-  disk write. It must raise throughput and keep histories linearizable.
-
-Out of scope, as planned: snapshots and log compaction, cross-shard transactions, resharding and
-membership changes, and pipelined replication.
+The chat app should use Backchannel like one storage server, without its limits: it keeps serving
+through crashes, loses no acknowledged message, stores each message once, always returns an
+up-to-date history, and scales with more shard groups. Batching was a stretch goal.
 
 = Design and implementation <sec-design>
 
 == Architecture
 
-Keys are split across independent Raft groups with no central master, as @fig-topology shows.
-Every process, server or client, gets the same list of servers (`id:group:host:port`) on its
-command line, from one cluster file. So every process computes the same key-to-group map.
+@fig-arch shows the implementation. Each chat server links the client library, which hashes a
+channel's key to a shard group and sends the request to that group's leader. Each group is 3
+server processes that replicate one Raft log. There is no central master. Every process gets the
+same list of servers (`id:group:host:port`) from one cluster file, so every process computes the
+same key-to-group map. The protocol code is shared by all processes.
 
 #figure(
   cetz.canvas(length: 1mm, {
     import cetz.draw: *
-    // Spacing ladder (mm): every gap, padding and margin is one of these.
-    let sp(n) = { assert(n in (1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32, 48, 64)); n }
-    let fs = 10.5pt
-    let lfs = 9.5pt
-    let lr = 2.5
-    let cap = fs * 0.7 / 1mm
+    let fs = 9pt
+    let ffs = 7pt
     let thin = 0.5pt
     let mid = 0.75pt
     let heavy = 1pt
-    let r = 3
-    let node(pos, leader, rad: r, size: fs) = {
-      circle(pos, radius: rad, stroke: mid + accent, fill: if leader { accent } else { white })
-      content(pos, text(size, fill: if leader { white } else { accent }, if leader [L] else [F]))
-    }
-    let label(pos, anchor, body, size: fs) = content(pos, anchor: anchor, text(size, body))
-    let arrow(a, b, paint, dash: none) = line(a, b, mark: (end: ">", fill: paint, scale: 0.9),
-      stroke: (paint: paint, thickness: heavy, dash: dash))
-
-    // Shard groups: three replicas each, a vertical edge facing the chat server.
-    let pad = sp(3)
-    let padx = sp(4)
-    let edge = sp(20)
-    let reach = 17
-    let pw = 2 * padx + 2 * r + reach
-    let ph = 2 * pad + 2 * r + edge
-    let srv-right = pw
-    let lib = (padx, pw - padx)
-    let px = srv-right + sp(64)
-    let stride = ph + sp(2) + cap + sp(3)
-    let top(g) = -g * stride
-    let pts(g) = {
-      let y = top(g) - pad - r
-      ((px + padx + r, y), (px + padx + r, y - edge), (px + padx + r + reach, y - edge / 2))
-    }
-    let leaders = (2, 1, 0)
-    for g in range(3) {
-      rect((px, top(g)), (px + pw, top(g) - ph), stroke: thin + group-ink, fill: group-fill)
-      label((px, top(g) + sp(2)), "base-west", [Shard group #g])
-      let p = pts(g)
-      for (i, j) in ((0, 1), (1, 2), (2, 0)) { line(p.at(i), p.at(j), stroke: thin + raft-ink) }
-      for i in range(3) { node(p.at(i), i == leaders.at(g)) }
+    let label(pos, anchor, body, size: ffs) = content(pos, anchor: anchor, text(size, body))
+    let arrow(..pts, paint: accent, dash: none, w: mid) = line(..pts,
+      mark: (end: ">", fill: paint, scale: 0.8), stroke: (paint: paint, thickness: w, dash: dash))
+    // A module: a white box with its name and its source files.
+    let module(a, b, name, file, ink: accent) = {
+      rect(a, b, stroke: thin + ink, fill: white)
+      content(((a.at(0) + b.at(0)) / 2, (a.at(1) + b.at(1)) / 2), align(center,
+        text(fs, name) + linebreak() + text(ffs, raw(file))))
     }
 
-    // Chat servers (a stacked copy behind), each layer the size of a shard group panel,
-    // with a client library module inside.
-    let (f, l, _) = pts(1)
-    let srv = (0, srv-right, top(1), top(1) - ph)
-    let lib-top = srv.at(2) - pad
-    let lib-bot = srv.at(3) + pad
-    rect((srv.at(0) + sp(2), srv.at(2) - sp(2)), (srv.at(1) + sp(2), srv.at(3) - sp(2)),
-      stroke: thin + server-ink, fill: server-fill)
-    rect((srv.at(0), srv.at(2)), (srv.at(1), srv.at(3)), stroke: thin + server-ink, fill: server-fill)
-    rect((lib.at(0), lib-top), (lib.at(1), lib-bot), stroke: thin + server-ink, fill: white, name: "lib")
-    content("lib", align(center, text(fs)[Client \ library]))
-    label((srv.at(0), srv.at(2) + sp(2)), "base-west", [Chat server])
+    // Shard group g, with a copy behind it for the other groups.
+    let (gx0, gy0, gx1, gy1) = (48, -4, 163, -103)
+    rect((gx0 + 2, gy0 - 2), (gx1 + 2, gy1 - 2), stroke: thin + group-ink, fill: group-fill)
+    rect((gx0, gy0), (gx1, gy1), stroke: thin + group-ink, fill: group-fill)
+    label((gx0, gy0 + 2), "base-west", [Shard group _g_ (one of _G_), 3 servers], size: fs)
 
-    // Routing exchange with group 1: request to a follower and its redirect, then the retry at
-    // the leader and its reply. Requests are labelled above their arrows, replies below.
-    let off = sp(2)
-    let hit = calc.sqrt(r * r - off * off)
-    let tx = srv.at(1) + sp(2) + sp(4)
-    arrow((lib.at(1), f.at(1) + off), (f.at(0) - hit, f.at(1) + off), accent)
-    label((tx, f.at(1) + off + sp(2)), "south-west", [#step(1) `Append(k, v)`])
-    arrow((f.at(0) - hit, f.at(1) - off), (lib.at(1), f.at(1) - off), redirect, dash: "dashed")
-    label((tx, f.at(1) - off - sp(2)), "north-west", [#step(2) `NOT_LEADER`, hint])
-    arrow((lib.at(1), l.at(1) + off), (l.at(0) - hit, l.at(1) + off), accent)
-    label((tx, l.at(1) + off + sp(2)), "south-west", [#step(3) retry at leader])
-    arrow((l.at(0) - hit, l.at(1) - off), (lib.at(1), l.at(1) - off), redirect, dash: "dashed")
-    label((tx, l.at(1) - off - sp(2)), "north-west", [#step(4) `OK`])
+    // The leader and its modules: a main column (55-98) and a side column (102-124).
+    rect((51, -8), (128, -99), stroke: mid + accent, fill: white)
+    label((54, -10), "north-west", [*Leader* #h(1mm) #text(ffs, raw("src/server/"))], size: fs)
+    module((55, -15), (98, -31), [Connection threads], "server")
+    module((102, -15), (124, -31), [Faults], "fault_injector")
+    module((55, -36), (98, -46), [Request rules], "handler")
+    rect((55, -51), (124, -66), stroke: thin + accent, fill: white)
+    content((89.5, -58.5), align(center, text(fs)[Raft: election, replication, commit] +
+      linebreak() + text(ffs)[ticker, peer, applier and flusher threads #h(1mm) #raw("raft")]))
+    module((55, -71), (98, -83), [State machine: store, dedup], "state_machine, store")
+    module((102, -71), (124, -83), [Raft log], "raft_log")
+    rect((102, -88), (124, -96), stroke: (paint: accent, thickness: thin, dash: "dashed"),
+      fill: white)
+    content((113, -92), text(ffs)[local disk])
 
-    // Legend, beside group 0.
-    let row = sp(8)
-    let ly = top(0) - ph / 2 + row
-    let lx = (0, 40)
-    let key(x, y, sym, body) = { sym; label((x + 8 + sp(2), y), "west", body, size: lfs) }
-    key(lx.at(0), ly, node((lx.at(0) + 4, ly), true, rad: lr, size: lfs), [Leader])
-    key(lx.at(0), ly - row, node((lx.at(0) + 4, ly - row), false, rad: lr, size: lfs), [Follower])
-    key(lx.at(0), ly - 2 * row, line((lx.at(0), ly - 2 * row), (lx.at(0) + 8, ly - 2 * row),
-      stroke: thin + raft-ink), [Raft traffic])
-    key(lx.at(1), ly, arrow((lx.at(1), ly), (lx.at(1) + 8, ly), accent), [Request])
-    key(lx.at(1), ly - row, arrow((lx.at(1) + 8, ly - row), (lx.at(1), ly - row), redirect,
-      dash: "dashed"), [Reply])
+    arrow((76.5, -31), (76.5, -36))
+    arrow((98, -23), (102, -23))
+    arrow((76.5, -46), (76.5, -51))
+    label((78.5, -48.5), "west", [replicate, read barrier])
+    arrow((76.5, -66), (76.5, -71))
+    label((78.5, -68.5), "west", [apply])
+    arrow((113, -66), (113, -71))
+    arrow((113, -83), (113, -88))
 
-    // Walkthrough of the numbered steps, in the free space beside group 2.
-    content((0, top(2) - sp(3)), anchor: "north-west", box(width: (px - sp(8)) * 1mm, {
-      set text(fs)
-      set enum(numbering: n => step(n), spacing: 0.9em)
-      set par(justify: false)
-      enum(
-        [The library sends `Append(k, v)` to group 1.],
-        [A follower replies `NOT_LEADER` with a hint.],
-        [The library retries at the leader.],
-        [The leader serves it and replies `OK`.],
-      )
-    }))
+    // The followers.
+    for y in (-38, -66) {
+      rect((134, y), (160, y - 14), stroke: thin + accent, fill: white)
+      content((147, y - 7), align(center, text(fs)[Follower] + linebreak() +
+        text(ffs)[same modules]))
+      arrow((124, -58.5), (134, y - 7))
+    }
+    label((147, -59), "center", [Raft RPCs])
+
+    // A chat server with the client library, and the fault tool.
+    label((0, -9), "base-west", [Chat server], size: fs)
+    rect((0, -11), (33, -47), stroke: thin + server-ink, fill: server-fill)
+    rect((3, -14), (30, -44), stroke: thin + accent, fill: white)
+    content((16.5, -29), align(center, text(fs)[Client library] + linebreak() +
+      text(ffs, raw("src/client/")) + v(1.5mm) +
+      text(ffs)[key hash \ leader cache \ retries \ sequence numbers]))
+    module((0, -60), (33, -70), [Fault tool], "src/tools/fault", ink: server-ink)
+
+    arrow((30, -17), (55, -17), w: heavy)
+    label((34, -16), "south-west", [`Append`, `Get`])
+    arrow((55, -22), (30, -22), dash: "dashed", w: heavy)
+    label((34, -23), "north-west", [`OK` or a hint])
+    arrow((33, -65), (45, -65), (45, -29), (55, -29), w: heavy)
+    label((35, -64), "south-west", [faults])
+
+    // The shared protocol layer.
+    rect((0, -109), (163, -117), stroke: thin + group-ink, fill: group-fill)
+    content((81.5, -113), text(ffs)[#raw("src/protocol/"): sockets with timeouts, framing,
+      message codecs, config parser, key hash. Every process uses it.])
   }),
-  caption: [Backchannel topology, with the routing of one request.],
-) <fig-topology>
+  caption: [The implementation: a chat server, one shard group and the modules of a server.],
+  placement: auto,
+) <fig-arch>
 
 == Code structure
 
@@ -228,20 +180,23 @@ command line, from one cluster file. So every process computes the same key-to-g
     rule,
     table.header[Part][Files and role],
     midrule,
-    [Protocol], [`src/protocol/`: sockets with timeouts, framing, the client and Raft message
-      codecs, the fault-control messages, the config parser and the key hash],
-    [Client library], [`src/client/`: routing, leader cache, retries, sequence numbers; the
-      chat message record format],
-    [Server], [`src/server/`: the RPC layer (`server`), the request rules (`handler`), Raft
-      (`raft`), the persistent log (`raft_log`), the state machine (`state_machine`, `store`)
-      and fault injection (`fault_injector`)],
+    [Protocol], [`src/protocol/`: sockets with timeouts (`socket`, `listener`, `connector`),
+      framing and the client codec (`messages`), the Raft and fault-control codecs
+      (`raft_messages`, `fault_messages`), big-endian encoding (`wire.h`), the config parser
+      (`config`) and the key hash (`shard.h`)],
+    [Client library], [`src/client/`: routing, leader cache, retries and sequence numbers
+      (`client`), the chat message record (`record`) and the workload log format (`op_log`)],
+    [Server], [`src/server/`: the process (`main.cpp`), connections and dispatch (`server`), the
+      request rules (`handler`), Raft (`raft`), the persistent log (`raft_log`), the state
+      machine and store (`state_machine`, `store`) and fault injection (`fault_injector`)],
     [Tools], [`src/tools/`: the chat CLI (`chat`), the workload client (`workload`) and the
       fault tool (`fault`)],
-    [Scripts], [`scripts/cluster.sh` (start, stop, crash and restart servers over ssh),
-      `scripts/experiment.py` (the experiment driver), `scripts/analyze.py` (the history checker
-      and the analysis)],
-    [Tests], [18 C++ test suites (plain `main()` programs with `assert`) and the Python checker
-      tests. Most suites start real server processes on local ports.],
+    [Scripts], [`scripts/`: `cluster.sh` (start, stop, crash and restart servers over ssh),
+      `experiment.py` (the experiment driver), `analyze.py` (the history checker and the
+      analysis) and `report.py` (the text summary and the PDF report)],
+    [Experiments], [`run-experiments.sh` (one command to rerun the experiments),
+      `experiments/hosts.conf` (the machines), and per experiment `data/`, `summary.txt` and
+      `report.pdf` (our results)],
     rule,
   ),
   caption: [Code structure.],
@@ -282,6 +237,8 @@ command line, from one cluster file. So every process computes the same key-to-g
 - After 10~s of retries, the library reports `unknown`: the request may or may not have taken
   effect.
 - A reply from another group, or `WRONG_GROUP`, fails the request at once.
+- A reply carries the request's client id and sequence number, so the client skips a late
+  reply to an earlier request on the same connection.
 
 == Server
 
@@ -318,55 +275,70 @@ dispatches each frame by its type byte. @tab-threads lists its threads.
 - *Timeouts.* Every accepted socket has a 30~s idle timeout, and every client socket a 1~s
   timeout. Peer connections use 100~ms for connect and for each RPC, well under the election
   timeout. No socket can block forever.
+- *Flags.* `--batch` turns on batching. `--no-dedup`, `--unsafe-reads` and `--reply-loss` are
+  only for the control runs of Experiments 3 and 4.
 
 == Raft
 
-The implementation follows Figure 2 of the Raft paper @raft. @fig-paths shows the write and read
-paths in one group.
+The implementation follows Figure 2 of the Raft paper @raft. @fig-paths shows how an `Append`
+and a `Get` move through the threads of a leader.
 
 #figure(
   cetz.canvas(length: 1cm, {
     import cetz.draw: *
-    let xs = (0, 5, 10)
-    let names = ([Client], [Leader], [Followers (#sym.times;2)])
-    for i in range(3) {
-      content((xs.at(i), 0.4), text(9pt, weight: "bold", names.at(i)))
-      line((xs.at(i), 0), (xs.at(i), -10.4), stroke: (paint: gray, dash: "dashed"))
+    let fs = 8.5pt
+    let ffs = 7pt
+    let xs = (1.4, 5.6, 10.4, 15.0)
+    let heads = (([Client], "src/client/"), ([Connection thread], "server, handler"),
+      ([Leader Raft], "raft, raft_log"), ([Followers (#sym.times;2)], "raft, raft_log"))
+    let bottom = -11.3
+    for i in range(4) {
+      rect((xs.at(i) - 1.35, 0.9), (xs.at(i) + 1.35, 0), stroke: 0.5pt + accent, fill: white)
+      content((xs.at(i), 0.45), align(center, text(fs, heads.at(i).at(0)) + linebreak() +
+        text(ffs, raw(heads.at(i).at(1)))))
+      line((xs.at(i), 0), (xs.at(i), bottom), stroke: (paint: group-ink, thickness: 0.5pt,
+        dash: "dashed"))
     }
-    let arr = (end: ">", fill: black)
-    let msg(y, a, b, label) = {
-      line((xs.at(a), y), (xs.at(b), y), mark: arr)
-      content(((xs.at(a) + xs.at(b)) / 2, y + 0.27), text(8.5pt, label))
+    let msg(y, a, b, body, dash: none) = {
+      line((xs.at(a), y), (xs.at(b), y), mark: (end: ">", fill: accent, scale: 0.7),
+        stroke: (paint: accent, thickness: 0.75pt, dash: dash))
+      content(((xs.at(a) + xs.at(b)) / 2, y + 0.22), text(ffs, body))
     }
-    let note(y, i, body) = content((xs.at(i), y),
-      box(fill: white, inset: 2pt, outset: (x: 1pt, y: 3pt), text(8.5pt, body)))
-    let section(y, body) = content((-0.9, y), anchor: "east", text(9pt, style: "italic", body))
+    let note(y, i, body) = content((xs.at(i), y), box(fill: group-fill, stroke: 0.5pt + group-ink,
+      inset: (x: 3pt, y: 2.5pt), text(ffs, body)))
+    let section(y, body) = content((-0.2, y), anchor: "west", text(fs, weight: "bold", body))
 
-    section(-0.6, [Write])
-    msg(-0.6, 0, 1, [`Append(k, v)`, client id, seq])
-    note(-1.3, 1, [append to log, persist])
-    msg(-2.0, 1, 2, [`AppendEntries`])
-    note(-2.6, 2, [append, persist])
-    msg(-3.2, 2, 1, [ack])
-    note(-3.9, 1, [majority: commit, apply (dedup check)])
-    msg(-4.6, 1, 0, [`OK`])
+    section(-0.55, [Write])
+    msg(-1.0, 0, 1, [`Append(k, v)`, client id, seq])
+    msg(-1.6, 1, 2, [rules pass, not applied: `replicate`])
+    note(-2.2, 2, [append to `raft.log`, `fsync` (`--batch`: the flusher)])
+    msg(-2.8, 2, 3, [peer thread: `AppendEntries`])
+    note(-3.4, 3, [append, `fsync`])
+    msg(-4.0, 3, 2, [success, match index], dash: "dashed")
+    note(-4.6, 2, [a majority stores it: commit; the applier applies it])
+    msg(-5.2, 2, 1, [applied, same term], dash: "dashed")
+    msg(-5.8, 1, 0, [`OK`], dash: "dashed")
 
-    section(-5.8, [Read])
-    msg(-5.8, 0, 1, [`Get(k)`])
-    note(-6.5, 1, [readIndex #sym.arrow.l commitIndex])
-    msg(-7.2, 1, 2, [heartbeat])
-    msg(-7.9, 2, 1, [ack])
-    note(-8.6, 1, [still leader; wait until applied #sym.gt.eq readIndex])
-    msg(-9.3, 1, 0, [`OK`, value])
+    section(-6.35, [Read])
+    msg(-6.8, 0, 1, [`Get(k)`])
+    msg(-7.4, 1, 2, [rules pass: read barrier])
+    note(-8.0, 2, [own-term entry committed; readIndex #sym.arrow.l commitIndex; new round])
+    msg(-8.6, 2, 3, [peer thread: `AppendEntries` (round)])
+    msg(-9.2, 3, 2, [any reply in this term], dash: "dashed")
+    note(-9.8, 2, [a majority acked the round; applied #sym.gt.eq readIndex])
+    msg(-10.4, 2, 1, [ok], dash: "dashed")
+    msg(-11.0, 1, 0, [`OK`, the history from the store], dash: "dashed")
   }),
-  caption: [Write and read paths in one shard group.],
+  caption: [Write and read paths through the threads of a leader. Solid arrows are requests or
+    calls; dashed arrows are replies or wake-ups.],
+  placement: auto,
 ) <fig-paths>
 
 - *Election.* Randomized 250--500~ms timeouts and 50~ms heartbeats. A vote needs a log at least
   as up-to-date as the voter's (Section 5.4.1). A leader that steps down resets its election
   timer, so a deposed leader does not disrupt the new one at once.
 - *Replication.* The leader appends a client's `Append` to its log (with `fsync`) and wakes the
-  peer threads. A follower stores new entries (with `fsync`) before it replies. On a mismatch,
+  peer threads. Each peer thread sends the entries its follower lacks. A follower stores new entries (with `fsync`) before it replies. On a mismatch,
   its reply carries a conflict hint (its log length, or the conflicting term and its first
   index), so the leader backs up by a term at a time, not an entry at a time.
 - *Commit.* The leader commits the highest index that a majority stores, counting only entries
@@ -467,49 +439,107 @@ messages that never arrive. The fault tool (`build/bin/fault`) sets them with a 
   much as an earlier one; a read has no message whose `Append` started after the read ended; an
   `Append` acknowledged before another started comes first; and every message appears at most
   once, with every acknowledged one in the final read.
-- *Analysis* (`scripts/analyze.py exp1`--`exp6`). One row per run and one summary per variant
-  (median, minimum and maximum over 5 runs), and the pass rule of each experiment.
+- *Analysis* (`scripts/analyze.py exp1`--`exp6`). It writes one row per run (`runs.csv`) and
+  one row per variant (`summary.csv`: median, minimum and maximum over the runs, and whether the
+  variant passed the experiment's rule, with the problems if not).
+- *Reports* (`scripts/report.py`). It turns the CSV files of an experiment into a text summary
+  (`summary.txt`) and a PDF with tables and graphs (`report.pdf`).
+- *One command* (`run-experiments.sh`). It checks the machines in `experiments/hosts.conf`,
+  builds, writes the cluster files, and for each experiment runs the driver, the analysis and
+  the report. Quick mode runs each variant once; `--full` repeats our 5 runs.
 
 = Assumptions and justifications <sec-assumptions>
 
-#todo[Review. These are short lines from our design decisions.]
+== Assumptions
 
-- *Failures are crash-recover and non-Byzantine.* Any number of servers can crash at the same
-  time. A group serves only while a majority is up, so Backchannel prefers consistency to
-  availability.
+- *Failures are crash-recover, not Byzantine.* Any number of servers can crash at once. A group
+  serves only while a majority is up: Backchannel prefers consistency to availability.
 - *The network can lose, delay, duplicate and reorder messages, and can partition.* Raft
   tolerates all of these. The fault injector produces partitions and lost replies.
-- *Each server's disk is local and survives a process crash.* So every promise is synced before
-  a reply. The NFS home folder is shared and slow to sync, so no Raft data goes there.
-- *The configuration is fixed at startup.* Membership changes and resharding are out of scope.
-- *A client has at most one outstanding request.* This lets the dedup table keep only one
-  sequence number per client.
-- *Timing.* The election timeout is 250--500~ms, not the paper's 150--300~ms, to stay well above
-  the 100~ms peer timeout and the `fsync` time. The commit wait (900~ms) stays under the
-  client's attempt timeout (1~s), so the server never answers a client that has gone.
-- *Threads and one mutex instead of an event loop.* A thread per connection and per peer with
-  one lock is simple and obviously correct. An event loop would be faster but needs much more
-  code.
-- *One `fsync` per entry by default.* This is the slow, simple baseline. Batching (@sec-exp6)
+- *Each server's disk is local and survives a process crash.* The NFS home folder is shared and
+  slow to `fsync`, so no Raft data goes there. A server id always restarts on the same machine.
+- *The configuration is fixed at startup.* One cluster file gives every process the same server
+  list. Membership changes and resharding are out of scope.
+- *A client has at most one request outstanding, and a retry keeps its sequence number.* A
+  restarted client takes a new random id, so it counts as a new client.
+- *Clocks are not trusted.* Reads use a heartbeat round, not leases. The experiments compare only
+  times from one machine's clock.
+
+== Design choices
+
+- *Threads and one mutex, not an event loop.* With one lock there is no lock order, so Raft and
+  the store cannot deadlock. An event loop would be faster but needs much more code.
+- *The log first, the store last.* Only committed entries reach the store, in log order. An
+  uncommitted entry can still be removed by a new leader, and the store has no undo.
+- *Fail-stop on a disk error.* After a failed write or `fsync`, the disk state is unknown, so the
+  server exits instead of risking a broken promise.
+- *A dedup table of one number per client.* Because a client has one request outstanding, the
+  last applied sequence number finds every duplicate. The reply need not be kept, because an
+  applied `Append` always replies `OK`.
+- *Timeouts in order.* The election timeout is 250--500~ms, not the paper's 150--300~ms, to stay
+  well above the 100~ms peer timeout and the `fsync` time. The commit wait (900~ms) stays under
+  the client's 1~s attempt timeout, so the server never answers a client that has gone.
+- *A 500~ms wait before a client returns to a failed server.* Without it, a stale hint made one
+  client open 45,300 connections in 1.9~s. The cost: a new leader is found up to 500~ms later.
+- *The whole history in one reply.* A `Get` is one key and one reply, and the server never parses
+  records. The largest history in our runs, 1,720 messages (about 150~KB), is far under the
+  4~MiB frame; pagination is future work. Read latency grows with the history.
+- *One `fsync` per entry by default.* This is the slow, simple baseline. Batching (#link(<sec-exp6>)[Experiment 6])
   measures what grouping the writes buys.
 
 = Achievements and underachievement <sec-achieve>
 
-#todo[Write this section. Facts from the evaluation:]
+All six experiments ran on the Khoury cluster, 5 runs each. Every run that is not a control has
+0 checker violations and ends with identical replicas, and both controls show their effect in
+every run. @tab-achieve sums up each goal; @sec-eval has the details. One command,
+`run-experiments.sh`, reruns all of it; its quick mode reproduced every result in about 30
+minutes.
 
-- All six experiments ran on the Khoury cluster, 5 runs each, with 0 checker violations in every
-  run that is not a control. Both controls showed their effect in every run.
-- Replication, crash recovery, exactly-once writes, linearizable operations and batching meet
-  their success criteria.
-- Sharding is partly met: 3 groups reach 2.32#sym.times, under the 2.5#sym.times target. The
-  reasons are in @sec-exp5.
-- Known limitations: throughput falls after the peak, because the leader wakes every waiting
-  request thread after each applied entry; restart time grows with the log, because there are no
-  snapshots.
+#figure(
+  table(
+    columns: (auto, 1fr, auto),
+    align: (left, left, left),
+    rule,
+    table.header[Goal][Result][Met],
+    midrule,
+    [Replication and failover], [Writes stop for 0.55~s after a leader crash and 0.95~s after a
+      leader partition, under the 2~s limit; no message lost], [Yes],
+    [Crash recovery], [A restarted follower always catches up; no acknowledged message lost
+      after the whole group crashed], [Yes],
+    [Exactly-once writes], [0 duplicates with dedup; about 168 extra copies per run without it],
+      [Yes],
+    [Linearizable operations], [0 violations over about 6,800 checked reads per run; about 325
+      stale reads per run without the heartbeat round], [Yes],
+    [Sharding], [3 groups reach 2.32#sym.times the throughput of one; the target was
+      2.5#sym.times], [Partly],
+    [Batching (stretch)], [3.77#sym.times the throughput at 32 clients, still 0 violations],
+      [Yes],
+    rule,
+  ),
+  caption: [Goals and results.],
+) <tab-achieve>
+
+*Sharding fell short.* Throughput grows with the groups, but not enough. We found two causes,
+and a third we could not explain (#link(<sec-exp5>)[Experiment 5]):
+
+- The hash does not split the 3,000 keys evenly: the busiest group gets 34.2% of them, which
+  caps 3 groups at 2.92#sym.times.
+- The sweep doubles the clients, so the 3-group peak falls between 64 and 128 clients.
+- When groups share the client machines, each does about 80% of what one group does alone. The
+  groups and the client machines are not the limit; we did not find the cause.
+
+*Known limitations.*
+
+- Throughput falls after the peak: the leader wakes every waiting request thread after each
+  applied entry. Waking only the thread whose entry is applied would fix this.
+- Restart time grows with the log, because there are no snapshots (about 0.8~#sym.mu\s per
+  entry).
+- Without batching, a follower that is far behind catches up one entry per round trip.
+- A `Get` returns the whole history, so its latency grows with the channel.
 
 = Changes from the plan <sec-changes>
 
-- *Batching, the stretch goal, was built and evaluated* (@sec-exp6).
+- *Batching, the stretch goal, was built and evaluated* (#link(<sec-exp6>)[Experiment 6]).
 - *Load for Experiments 1--4.* The plan fixed only Experiment 4's load. All four use 10
   closed-loop clients at most 20 operations a second each, so their numbers compare.
 - *Channel counts.* Experiments 1 and 3 use 10 channels, Experiment 2 uses 100 (so a `Get`
@@ -518,7 +548,7 @@ messages that never arrive. The fault tool (`build/bin/fault`) sets them with a 
 - *Experiment 3.* The reply loss is a server flag for the whole run, not a runtime fault, so a
   restarted leader keeps losing replies, as a real network would.
 - *Experiment 4.* 2 of the 10 clients only read. With only update-heavy clients, the control
-  showed no stale reads (@sec-exp4).
+  showed no stale reads (#link(<sec-exp4>)[Experiment 4]).
 - *Experiment 5.* A first sweep with 300 channels and one client machine was limited by the
   client machine, not the cluster, for 2 and 3 groups. The final sweep uses 3,000 channels and
   at most 32 clients per client machine, on up to 4 client machines. The steps double (1 to 128
@@ -530,27 +560,23 @@ messages that never arrive. The fault tool (`build/bin/fault`) sets them with a 
 
 = Evaluation <sec-eval>
 
+// The subsections of this section have no numbers.
+#show heading.where(level: 2): set heading(numbering: none)
+
 == Setup
 
-- *Machines.* Khoury Linux machines, one server per machine, data on each machine's local disk.
-  Experiments 1--4 and 6 use one group on linux-071--073. Experiment 5 uses up to 9 server
-  machines (linux-071--080 without 075) and up to 4 client machines (linux-081--084).
-- *Clients.* For Experiments 1--4, all clients run on one machine with the driver, so every
-  timestamp comes from one clock.
-- *Runs.* Each variant runs 5 times. We report the median, with the minimum and maximum. Every
-  run starts from fresh data directories or from a backup.
-- *Throughput* counts completed operations from 2~s after the workload starts to its end.
-- *Unavailability window* is the largest gap between two successful `Append`s, over all
-  clients, that overlaps the fault. It uses only the client clock, and its error is the normal
-  gap between `Append`s, about 10~ms.
-- *Restart time* comes from one server's own log: reading the log (`opening the log` to
-  `started`), then catching up (`started` to `caught up to index N`).
-- *Correctness.* The checker checks the final read of every channel in Experiments 1--3, and
-  every read in Experiment 4. Every run must also end with identical `raft.log` files on all
-  replicas.
-
-#todo[The figures come from `results/` with `docs/report-figures.py`; move it to `report.py` with the
-submission work.]
+- *Machines.* Khoury Linux machines, one server on each, with its data on the local disk.
+  Experiments 1--4 and 6 use one group (linux-071--073). Experiment 5 uses up to 9 server
+  machines and 4 client machines.
+- *Runs.* Each variant runs 5 times, from fresh data or from a backup of pre-filled data. We
+  report the median, with the minimum and maximum.
+- *One clock.* In Experiments 1--4, the clients and the driver run on one machine, so all times
+  in a run come from one clock.
+- *Metrics.* Throughput counts the operations completed from 2~s after the start. The
+  unavailability window is the largest gap between two successful `Append`s that overlaps the
+  fault (error about 10~ms). Restart time comes from the server's own log lines.
+- *Correctness.* The checker checks the final read of every channel (Experiments 1--3) or every
+  read (Experiment 4). Every run must end with identical `raft.log` files on all replicas.
 
 == Experiment 1: Replication and failover <sec-exp1>
 
@@ -612,17 +638,17 @@ all 3 servers and restarts them at 30~s.
 One group, 10 clients, 10 channels, 60~s, 20% of client replies dropped, and a leader crash
 every 10~s, restarted 5~s later.
 
-#figure(
-  image("figures/exp3-dedup.svg", width: 58%),
-  caption: [Retries and duplicates per run, with dedup on and off (medians, with min and max).],
-) <fig-exp3>
-
 - *Met.* With dedup, the checker found no message twice in any run, although about 139
   `Append`s per run were retried.
 - *Control met.* Without dedup, almost every retried `Append` became a duplicate (139 messages,
   168 extra copies per run), in every run.
 - The real load is about 20~ops/s, not 200: each lost reply costs its client the 1~s attempt
   timeout. For the same reason, p99 latency is 4.1--4.7~s.
+
+#figure(
+  image("figures/exp3-dedup.svg", width: 58%),
+  caption: [Retries and duplicates per run, with dedup on and off (medians, with min and max).],
+) <fig-exp3>
 
 == Experiment 4: Linearizable operations <sec-exp4>
 
@@ -681,8 +707,7 @@ peak is the first step that the next step beats by less than 5%.
   the busiest group has 34.2% of the keys, and the speedup is at most 2.92#sym.times.
 - *Each group does less when it shares the clients.* At its best step, each of 2 or 3 groups
   does 16,500--17,500~ops/s, about 80% of one group alone. The groups agree within 5% and the
-  client machines within 1%, so no machine is slow. We did not find the cause. #todo[Decide how
-  much to say here.]
+  client machines within 1%, so no machine is slow. We did not find the cause.
 - *The 3-group peak lies between two steps.* One group peaks at 32 clients, so 3 groups need
   about 96. At 64 clients each group has about 21; at 128, about 43, past the peak of one group.
 - *Throughput falls after the peak.* For one group, from 21,655 to 13,791~ops/s at 128 clients.
@@ -729,14 +754,34 @@ and 32 clients, with batching off and on.
 
 = How to run <sec-run>
 
-#todo[Copy the final instructions from the README of the `submission` branch.]
+The `README.md` has every step. In short, log in to a Khoury Linux machine and go to the project
+folder, which must be in your home folder: all Khoury machines share it.
 
-- *Build* on Khoury Linux (g++ 8.5, C++17): `make` builds `build/bin/server`, `chat`, `workload`
-  and `fault`.
-- *Run a cluster:* `scripts/cluster.sh start clusters/local-6.txt` starts 6 servers (2 groups) on
-  one machine. `build/bin/chat` posts and loads messages. `scripts/cluster.sh stop` stops them.
-- *Run the experiments:* `./run-experiments.sh` deploys the servers on several Khoury machines,
-  runs each experiment, and writes a text summary and a PDF report of graphs per experiment.
++ *Set up* passwordless ssh between the Khoury machines (one time). The machines already have
+  g++ 8.5, make and Python 3.6.
++ *Build* with `make`. It makes `build/bin/server`, `chat`, `workload` and `fault`.
++ *Run a cluster on one machine.* `clusters/local-6.txt` has 2 groups of 3 servers. Kill and
+  restart a server while a `loop` runs to see failover. Always stop the servers at the end.
+  ```
+  scripts/cluster.sh start clusters/local-6.txt
+  S=$(scripts/cluster.sh args clusters/local-6.txt)
+  build/bin/chat $S post general alice "hello"
+  build/bin/chat $S load general
+  build/bin/chat $S loop general alice 100       # one post every 200 ms
+  scripts/cluster.sh kill clusters/local-6.txt 0
+  scripts/cluster.sh restart clusters/local-6.txt 0
+  scripts/cluster.sh stop clusters/local-6.txt
+  ```
++ *Rerun the experiments.* `experiments/hosts.conf` names 9 server machines and 3 client
+  machines. Run the script on a machine that is not in that file.
+  ```
+  ./run-experiments.sh all              # quick mode: each variant once, about 30 min
+  ./run-experiments.sh exp1 exp3        # some experiments
+  ./run-experiments.sh --full all       # 5 runs of each, as in this report, about 3 h
+  ```
+  The script checks the machines, builds, runs each experiment, checks its history and writes
+  the results to `reruns/`: `summary.txt` (text) and `report.pdf` (graphs) for each experiment,
+  and one line per experiment in `reruns/summary.txt`. Our own results are in `experiments/`.
 
 #heading(numbering: none)[References]
 
