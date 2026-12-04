@@ -1,0 +1,4 @@
+groups,peak_clients,reached,ops_per_s,get_p50_ms,get_p99_ms,append_p50_ms,append_p99_ms,client_cpu,max_ops_per_s,speedup
+1,32,True,21654.982,1.341,3.002,2.34,5.928,0.27,21654.982,1.0
+2,64,True,35206.648,1.491,4.834,2.721,11.96,0.243,35206.648,1.626
+3,64,True,50215.057,1.064,3.436,1.75,6.67,0.341,50215.057,2.319

@@ -1,0 +1,32 @@
+Experiment 6: Batching (stretch goal)
+=====================================
+
+Goal:     The leader sends several log entries per replication round and disk write.
+Setup:    1 group, update-heavy mix, 3,000 channels with 100 messages each, closed-loop
+          clients with no rate limit, 20 s per run, batching off and on. Then Experiment
+          4 (safe reads) again with batching on.
+
+Runs: 5 of each. Each value is the median [min, max] over the runs.
+
+Batching off and on:
+
+Clients  Off ops/s  On ops/s  Gain   Append p50 ms  Append p99 ms
+-------  ---------  --------  -----  -------------  -------------
+1        1,575      1,541     0.98x  0.83 -> 0.85   1.07 -> 1.05
+8        3,780      6,221     1.65x  3.23 -> 1.34   4.64 -> 2.40
+32       3,139      11,847    3.77x  18.91 -> 2.85  22.48 -> 6.03
+
+Experiment 4 (safe reads) with batching on:
+
+Variant  Runs  Check 1  2  3  4  5  6  Get p50/p99 ms  Lost
+-------  ----  -------  -  -  -  -  -  --------------  ----
+safe     5     0        0  0  0  0  0  1.41 / 3.25     0
+
+Check 2 counts stale reads: reads that miss an Append acknowledged before they started.
+
+Expected: Higher peak throughput with batching, and roughly unchanged latency at low
+          load.
+Success:  Batching raises throughput beyond the spread across its runs, and the rerun of
+          Experiment 4 finds no violations.
+
+Result:   MET

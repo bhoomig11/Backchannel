@@ -1,0 +1,20 @@
+Experiment 3: Exactly-once writes
+=================================
+
+Goal:     A request retried after a timeout takes effect only once, even if the server
+          applied it and only the reply was lost.
+Setup:    1 group, 10 clients at most 20 ops/s each, update-heavy mix, 10 channels, 60
+          s, 20% of client replies dropped, a leader crash every 10 s (restarted 5 s
+          later). The control turns off the dedup check (--no-dedup).
+
+Runs: 5 of each. Each value is the median [min, max] over the runs.
+
+Variant   Runs  Retried Appends  Duplicated      Extra copies    Lost  Ops/s
+--------  ----  ---------------  --------------  --------------  ----  -----------------
+dedup     5     139 [120, 146]   0               0               0     20.6 [19.1, 21.6]
+no-dedup  5     140 [138, 142]   139 [134, 141]  168 [164, 179]  0     20.0 [19.2, 21.3]
+
+Expected: With the dedup check off, duplicates appear in every control run.
+Success:  The checker finds no message twice. The control shows duplicates in every run.
+
+Result:   MET

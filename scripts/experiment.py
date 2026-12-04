@@ -2,14 +2,15 @@
 """Runs Experiments 1-6 on a cluster and keeps the files of each run.
 
   scripts/experiment.py exp1|exp2|exp3|exp4 --cluster FILE [--runs 5] [--only VARIANT]
-                        [--batch] [--overwrite]
+                        [--out ROOT] [--overwrite]
   scripts/experiment.py exp5 --cluster FILE [--clients 1,2,4,...,128] [--client-hosts H1,H2,...]
                         [--runs 5] ...
   scripts/experiment.py exp6 --cluster FILE [--clients 1,8,32] [--runs 5] ...
 
 A run starts the cluster from a backup with pre-filled channels, runs the workload while
 the experiment's timeline injects faults, heals, takes a final read and stops the cluster.
-Its files go to results/<exp>[-batch]/<variant>/run-<n>/:
+Its files go to ROOT/<exp>/runs/<variant>/run-<n>/, where ROOT is experiments/ unless --out
+names another folder:
 
   run.json         parameters and outcome
   events.log       one line per fault step: <wall_us> <action> begin|end [key=value ...]
@@ -21,10 +22,11 @@ Its files go to results/<exp>[-batch]/<variant>/run-<n>/:
   server-<id>.log  each server's log
 
 Experiment 5 runs once for each cluster file (1, 2 or 3 groups). Each step of its sweep is a
-variant, clients-<K>, in results/exp5[-batch]/g<groups>/. It has no faults and no final read.
+variant, clients-<K>, in runs/g<groups>/. It has no faults and no final read.
 A machine runs at most 32 clients: this one first, then the --client-hosts, over ssh.
 Experiment 6 runs the same steps on one group with the update-heavy mix, with batching off
-and on: results/exp6/batch-off|batch-on/clients-<K>/.
+and on (runs/batch-off|batch-on/clients-<K>/), then Experiment 4's safe variant with
+batching on (runs/exp4-batch/safe/).
 
 Run it on a client machine, not on a server's machine: the workload and the fault times
 then share one clock. It stops any servers of the cluster file that are running.
@@ -48,7 +50,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLUSTER_SH = os.path.join(REPO, 'scripts', 'cluster.sh')
 WORKLOAD = os.path.join(REPO, 'build', 'bin', 'workload')
 FAULT = os.path.join(REPO, 'build', 'bin', 'fault')
-RESULTS = os.path.join(REPO, 'results')
+EXPERIMENTS = os.path.join(REPO, 'experiments')
 # The local disk of the client machine. The workload logs every operation, and a slow
 # NFS write would stall its threads and distort the latencies.
 SCRATCH = os.path.join('/tmp', os.environ.get('USER', 'backchannel'), 'backchannel-run')
@@ -70,6 +72,7 @@ class RunError(Exception):
 
 
 Variant = collections.namedtuple('Variant', 'name flags messages timeline')
+Step = collections.namedtuple('Step', 'variant load final')
 Experiment = collections.namedtuple('Experiment', 'channels duration log_reads readers variants')
 Load = collections.namedtuple('Load', 'clients rate mix channels duration readers log_reads')
 
@@ -364,7 +367,7 @@ def fetch_server_logs(run):
 
 
 def collect(run, folder):
-    """Moves the run's files from the local disk to the results folder."""
+    """Moves the run's files from the local disk to the experiment folder."""
     log = os.path.join(run.folder, 'workload.log')
     if os.path.exists(log):
         with open(log, 'rb') as src, gzip.open(log + '.gz', 'wb', compresslevel=1) as dst:
@@ -427,11 +430,11 @@ def client_cpu(started):
     return seconds, cpus
 
 
-def do_run(name, variant, load, final, number, cluster, batch, folder, client_hosts):
+def do_run(name, variant, load, final, number, cluster, folder, client_hosts):
     scratch = os.path.join(SCRATCH, 'run')
     shutil.rmtree(scratch, ignore_errors=True)
     os.makedirs(scratch)
-    flags = variant.flags + (['--batch'] if batch else [])
+    flags = variant.flags
     run = Run(cluster, scratch, flags)
     info = {
         'experiment': name, 'variant': variant.name, 'run': number,
@@ -500,8 +503,13 @@ def client_counts(text):
     return counts
 
 
+def exp_load(exp):
+    """The load of Experiments 1-4: 10 rate-limited clients with the update-heavy mix."""
+    return Load(CLIENTS, RATE, 'update', exp.channels, exp.duration, exp.readers, exp.log_reads)
+
+
 def main():
-    parser = argparse.ArgumentParser(description='Run Experiments 1-5 (plan-report.typ).')
+    parser = argparse.ArgumentParser(description='Run Experiments 1-6 (plan-report.typ).')
     parser.add_argument('experiment', choices=sorted(EXPERIMENTS) + ['exp5', 'exp6'])
     parser.add_argument('--cluster', required=True,
                         help='a cluster file: one group for Experiments 1-4')
@@ -511,8 +519,8 @@ def main():
                         help='Experiments 5 and 6: the client counts of the steps')
     parser.add_argument('--client-hosts', default='',
                         help='more client machines, comma-separated, used after this one')
-    parser.add_argument('--batch', action='store_true',
-                        help='servers batch; results go to results/<exp>-batch/')
+    parser.add_argument('--out', default=EXPERIMENTS,
+                        help='the folder of all experiments (default: experiments/)')
     parser.add_argument('--overwrite', action='store_true', help='replace existing runs')
     args = parser.parse_args()
 
@@ -520,60 +528,56 @@ def main():
         if not os.access(binary, os.X_OK):
             sys.exit('{} not found; run make'.format(binary))
     cluster = Cluster(args.cluster)
-    base = os.path.join(RESULTS, args.experiment + ('-batch' if args.batch else ''))
+    base = os.path.join(os.path.abspath(args.out), args.experiment, 'runs')
     one_group = len(cluster.groups) == 1 and 0 in cluster.groups
     if args.experiment == 'exp5':
         load = Load(None, 0, 'read', SWEEP_CHANNELS, SWEEP_DURATION, 0, False)
-        steps = [(Variant('clients-{}'.format(k), [], SWEEP_MESSAGES, no_faults),
-                  load._replace(clients=k)) for k in args.clients or SWEEP_CLIENTS]
+        steps = [Step(Variant('clients-{}'.format(k), [], SWEEP_MESSAGES, no_faults),
+                      load._replace(clients=k), False) for k in args.clients or SWEEP_CLIENTS]
         base = os.path.join(base, 'g{}'.format(len(cluster.groups)))
-        final = False
     elif args.experiment == 'exp6':
         if not one_group:
             sys.exit('Experiment 6 uses one group: use a cluster file with group 0 only')
-        if args.batch:
-            sys.exit('Experiment 6 runs with batching off and on; leave out --batch')
         load = Load(None, 0, 'update', SWEEP_CHANNELS, SWEEP_DURATION, 0, False)
-        steps = [(Variant('{}/clients-{}'.format(setting, k), flags, SWEEP_MESSAGES, no_faults),
-                  load._replace(clients=k))
+        steps = [Step(Variant('{}/clients-{}'.format(setting, k), flags, SWEEP_MESSAGES,
+                              no_faults), load._replace(clients=k), False)
                  for setting, flags in BATCH_SETTINGS for k in args.clients or BATCH_CLIENTS]
-        final = False
+        safe = EXPERIMENTS['exp4'].variants[0]
+        steps.append(Step(safe._replace(name='exp4-batch/' + safe.name,
+                                        flags=safe.flags + ['--batch']),
+                          exp_load(EXPERIMENTS['exp4']), True))
     else:
         if not one_group:
             sys.exit('Experiments 1-4 use one group: use a cluster file with group 0 only')
         exp = EXPERIMENTS[args.experiment]
-        load = Load(CLIENTS, RATE, 'update', exp.channels, exp.duration, exp.readers,
-                    exp.log_reads)
-        steps = [(v, load) for v in exp.variants]
-        final = True
-    chosen = [(v, load) for v, load in steps if args.only in (None, v.name)]
+        steps = [Step(v, exp_load(exp), True) for v in exp.variants]
+    chosen = [s for s in steps if args.only in (None, s.variant.name)]
     if not chosen:
         sys.exit('no variant {}; choose from {}'.format(
-            args.only, ', '.join(v.name for v, _ in steps)))
+            args.only, ', '.join(s.variant.name for s in steps)))
     client_hosts = [h for h in args.client_hosts.split(',') if h]
     try:
-        for _, load in chosen:
-            split_clients(load.clients, client_hosts)
+        for s in chosen:
+            split_clients(s.load.clients, client_hosts)
     except ValueError as error:
         sys.exit(str(error))
 
-    plan = [(v, load, n, os.path.join(base, v.name, 'run-{}'.format(n)))
-            for v, load in chosen for n in range(1, args.runs + 1)]
-    existing = [folder for _, _, _, folder in plan if os.path.exists(folder)]
+    plan = [(s, n, os.path.join(base, s.variant.name, 'run-{}'.format(n)))
+            for s in chosen for n in range(1, args.runs + 1)]
+    existing = [folder for _, _, folder in plan if os.path.exists(folder)]
     if existing and not args.overwrite:
         sys.exit('{} runs exist already, for example {}; use --overwrite to replace them'.format(
-            len(existing), os.path.relpath(existing[0], REPO)))
+            len(existing), existing[0]))
 
     failed = 0
-    for variant, load, number, folder in plan:
-        print('{} {} run {}/{} ...'.format(args.experiment, variant.name, number, args.runs),
+    for step, number, folder in plan:
+        print('{} {} run {}/{} ...'.format(args.experiment, step.variant.name, number, args.runs),
               flush=True)
-        info = do_run(args.experiment, variant, load, final, number, cluster, args.batch, folder,
-                      client_hosts)
+        info = do_run(args.experiment, step.variant, step.load, step.final, number, cluster,
+                      folder, client_hosts)
         seconds = (info['end_us'] - info['start_us']) / 1e6
         print('  {} in {:.0f} s; identical logs: {}; {}'.format(
-            info['status'], seconds, info.get('identical_logs', '-'),
-            os.path.relpath(folder, REPO)), flush=True)
+            info['status'], seconds, info.get('identical_logs', '-'), folder), flush=True)
         failed += info['status'] != 'ok'
     sys.exit(1 if failed else 0)
 

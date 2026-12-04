@@ -20,23 +20,31 @@ A token with no Append in the log is a pre-fill message: it may appear at most o
 every message of the run. A failed Append must not appear; an unknown one may.
 Exits 1 if there is a violation.
 
-exp1..exp4 measure every run of an experiment (default folder: results/<exp>) and write
-runs.csv (one row per run) and summary.csv (one row per variant: median, min and max of each
-metric, and whether every run meets the plan's success criterion). Every time comes from one
-clock: windows from the client log, restart and election times from one server's own log.
+Each experiment has one folder, experiments/<exp>/ by default (--dir to change): the runs
+in runs/, and the CSV files that this script writes in data/. Every experiment also gets
+verdict.csv: whether it meets the plan's success criterion, and if not, why.
+
+exp1..exp4 measure every run in runs/<variant>/run-<n>/ and write runs.csv (one row per run)
+and summary.csv (one row per variant: median, min and max of each metric, and whether every
+run meets the plan's success criterion). Every time comes from one clock: windows from the
+client log, restart and election times from one server's own log. exp1 also writes
+timeline.csv (successful Appends per 100 ms in the first run of each variant) and faults.csv
+(the fault spans of those runs), in seconds from the start of the workload.
 Exits 1 if a variant fails.
 
-exp5 reads the sweep in results/exp5/g<groups>/clients-<K>/run-<n>/ and writes runs.csv,
+exp5 reads the sweep in runs/g<groups>/clients-<K>/run-<n>/ and writes runs.csv,
 summary.csv (one row per group count and client count) and peaks.csv (one row per group
 count). The peak is the first step that the next step beats by less than 5%. It passes if
 every run is ok with no failed operation, every group count reaches its peak without a busy
 client machine, and 3 groups reach 2.5 times the 1-group peak throughput. A run with several
 client machines has one log for each; throughput counts only the time when all of them run.
 
-exp6 reads results/exp6/batch-off|batch-on/clients-<K>/run-<n>/ and writes runs.csv,
-summary.csv and batching.csv (one row per client count: off and on side by side). It passes
-if every run is ok with no failed operation and no busy client machine, and at the highest
-client count the slowest batch-on run beats the fastest batch-off run.
+exp6 reads runs/batch-off|batch-on/clients-<K>/run-<n>/ and writes runs.csv, summary.csv and
+batching.csv (one row per client count: off and on side by side). It passes if every run is
+ok with no failed operation and no busy client machine, and at the highest client count the
+slowest batch-on run beats the fastest batch-off run. It also measures the rerun of
+Experiment 4 with batching, runs/exp4-batch/safe/run-<n>/, with the Experiment 4 rules:
+exp4-batch-runs.csv and exp4-batch-summary.csv.
 Python 3.6, standard library only.
 """
 
@@ -54,8 +62,10 @@ import sys
 
 INF = float('inf')
 MAX_EXAMPLES = 5
-RESULTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'results')
+EXPERIMENTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           'experiments')
 WARMUP_US = 2000000      # throughput leaves out the first 2 s of the workload
+TIMELINE_BIN_US = 100000 # timeline.csv: successful Appends per 100 ms
 WINDOW_LIMIT_S = 2.0     # Experiment 1: a leader fault's window must be shorter
 SWEEP_GAIN = 1.05        # Experiment 5: the peak is the first step the next one beats by less
 SPEEDUP_GOAL = 2.5       # Experiment 5: 3 groups must reach this times the 1-group peak
@@ -559,19 +569,62 @@ def run_folders(base):
     return sorted(out)
 
 
-def analyze(name, base):
-    if not os.path.isdir(base):
-        sys.exit('no such folder: {}'.format(base))
+def timeline(runs):
+    """Successful Appends per 100 ms, and the fault spans, in the first run of each variant.
+    Times are seconds from the start of the workload, from the client clock."""
+    bins, faults = [], []
+    first = {}
+    for variant, number, folder in run_folders(runs):
+        first.setdefault(variant, folder)
+    for variant, folder in sorted(first.items()):
+        events = load_events(folder)
+        begin = next(e.time for e in events if e.action == 'workload' and e.phase == 'begin')
+        end = next((e.time for e in events if e.action == 'workload' and e.phase == 'end'), None)
+        counts = collections.Counter(
+            (op.end - begin) // TIMELINE_BIN_US for op in read_ops(workload_log(folder))
+            if op.kind == 'A' and op.outcome == 'ok' and op.end >= begin)
+        last = (end - begin) // TIMELINE_BIN_US if end else max(counts, default=0)
+        for b in range(last):
+            bins.append(collections.OrderedDict([('variant', variant),
+                                                 ('t_s', b * TIMELINE_BIN_US / 1e6),
+                                                 ('appends', counts[b])]))
+        for action in ('kill', 'partition'):
+            for span in fault_spans(events, action):
+                faults.append(collections.OrderedDict([
+                    ('variant', variant), ('action', action),
+                    ('begin_s', (span[0] - begin) / 1e6), ('end_s', (span[1] - begin) / 1e6)]))
+        heal = [e.time for e in events if e.action == 'heal' and e.phase == 'begin']
+        if any(f['action'] == 'partition' for f in faults if f['variant'] == variant) and heal:
+            faults.append(collections.OrderedDict([
+                ('variant', variant), ('action', 'heal'),
+                ('begin_s', (heal[0] - begin) / 1e6), ('end_s', (heal[0] - begin) / 1e6)]))
+    return bins, faults
+
+
+def analyze(name, base, runs=None, prefix=''):
+    """Measures runs/<variant>/run-<n>/ under base (or the given runs folder) and writes the
+    CSV files, with prefix, to base/data/."""
+    runs = runs or os.path.join(base, 'runs')
+    if not os.path.isdir(runs):
+        sys.exit('no such folder: {}'.format(runs))
     rows = []
-    for variant, number, folder in run_folders(base):
+    for variant, number, folder in run_folders(runs):
         row = collections.OrderedDict([('variant', variant), ('run', number)])
         row.update(run_metrics(name, folder))
         rows.append(row)
     if not rows:
-        sys.exit('no runs in {}'.format(base))
+        sys.exit('no runs in {}'.format(runs))
     summary = summarize(name, rows)
-    write_csv(os.path.join(base, 'runs.csv'), rows)
-    write_csv(os.path.join(base, 'summary.csv'), summary)
+    data = os.path.join(base, 'data')
+    os.makedirs(data, exist_ok=True)
+    written = [prefix + 'runs.csv', prefix + 'summary.csv']
+    write_csv(os.path.join(data, written[0]), rows)
+    write_csv(os.path.join(data, written[1]), summary)
+    if name == 'exp1':
+        bins, faults = timeline(runs)
+        write_csv(os.path.join(data, 'timeline.csv'), bins)
+        write_csv(os.path.join(data, 'faults.csv'), faults)
+        written += ['timeline.csv', 'faults.csv']
     for s in summary:
         print('{} ({} runs): {}'.format(s['variant'], s['runs'],
                                         'pass' if s['passed'] else 'FAIL: ' + s['problems']))
@@ -580,8 +633,10 @@ def analyze(name, base):
                 metric = key[:-len('_median')]
                 print('  {:20} {:>10.3f}  [{:.3f}, {:.3f}]'.format(
                     metric, s[key], s[metric + '_min'], s[metric + '_max']))
-    print('wrote {} and {}'.format(os.path.join(base, 'runs.csv'),
-                                   os.path.join(base, 'summary.csv')))
+    print('wrote {} in {}'.format(', '.join(written), data))
+    if not prefix:
+        write_verdict(base, ['{}: {}'.format(s['variant'], s['problems'])
+                             for s in summary if not s['passed']])
     return all(s['passed'] for s in summary)
 
 
@@ -709,13 +764,25 @@ def sweep_problems(rows, peaks):
     return out
 
 
+def write_verdict(base, found):
+    write_data(base, (('verdict.csv', [collections.OrderedDict([
+        ('passed', not found), ('problems', '; '.join(found))])]),))
+
+
+def write_data(base, tables):
+    data = os.path.join(base, 'data')
+    os.makedirs(data, exist_ok=True)
+    for name, table in tables:
+        write_csv(os.path.join(data, name), table)
+    return data
+
+
 def analyze_sweep(base):
-    rows = sweep_rows(base, r'g(\d+)$', 'groups')
+    rows = sweep_rows(os.path.join(base, 'runs'), r'g(\d+)$', 'groups')
     steps = sweep_steps(rows)
     peaks = sweep_peaks(steps)
     found = sweep_problems(rows, peaks)
-    for name, table in (('runs.csv', rows), ('summary.csv', steps), ('peaks.csv', peaks)):
-        write_csv(os.path.join(base, name), table)
+    data = write_data(base, (('runs.csv', rows), ('summary.csv', steps), ('peaks.csv', peaks)))
 
     print('groups clients      ops/s [min, max]       get p50/p99 ms  append p50/p99 ms  '
           'failed  client cpu')
@@ -736,7 +803,8 @@ def analyze_sweep(base):
                                   p['get_p99_ms'] or 0,
                                   '-' if p['speedup'] is None else '{:.2f}x'.format(p['speedup'])))
     print('pass' if not found else 'FAIL: ' + '; '.join(found))
-    print('wrote runs.csv, summary.csv and peaks.csv in {}'.format(base))
+    print('wrote runs.csv, summary.csv and peaks.csv in {}'.format(data))
+    write_verdict(base, found)
     return not found
 
 
@@ -780,12 +848,11 @@ def batching_problems(rows, table):
 
 
 def analyze_batching(base):
-    rows = sweep_rows(base, r'batch-(off|on)$', 'batching')
+    rows = sweep_rows(os.path.join(base, 'runs'), r'batch-(off|on)$', 'batching')
     steps = sweep_steps(rows, 'batching')
     table = batching_table(steps)
     found = batching_problems(rows, table)
-    for name, data in (('runs.csv', rows), ('summary.csv', steps), ('batching.csv', table)):
-        write_csv(os.path.join(base, name), data)
+    data = write_data(base, (('runs.csv', rows), ('summary.csv', steps), ('batching.csv', table)))
 
     print('clients   ops/s off -> on      gain   append p50 ms off -> on   '
           'append p99 ms off -> on')
@@ -795,7 +862,15 @@ def analyze_batching(base):
                           t['off_append_p50_ms'], t['on_append_p50_ms'], t['off_append_p99_ms'],
                           t['on_append_p99_ms']))
     print('pass' if not found else 'FAIL: ' + '; '.join(found))
-    print('wrote runs.csv, summary.csv and batching.csv in {}'.format(base))
+    print('wrote runs.csv, summary.csv and batching.csv in {}'.format(data))
+    rerun = os.path.join(base, 'runs', 'exp4-batch')
+    if os.path.isdir(rerun):
+        print('Experiment 4 with batching:')
+        if not analyze('exp4', base, rerun, 'exp4-batch-'):
+            found.append('the rerun of Experiment 4 with batching fails')
+    else:
+        found.append('no rerun of Experiment 4 with batching')
+    write_verdict(base, found)
     return not found
 
 
@@ -805,22 +880,24 @@ def main():
     commands.required = True
     check = commands.add_parser('check', help='run the history checker on one run folder')
     check.add_argument('run')
-    for name in sorted(METRICS):
-        exp = commands.add_parser(name, help='measure every run of ' + name)
-        exp.add_argument('--dir', help='the experiment folder (default: results/{})'.format(name))
-    sweep = commands.add_parser('exp5', help='measure the Experiment 5 sweep')
-    sweep.add_argument('--dir', help='the experiment folder (default: results/exp5)')
-    batching = commands.add_parser('exp6', help='measure Experiment 6, batching off and on')
-    batching.add_argument('--dir', help='the experiment folder (default: results/exp6)')
+    helps = dict({name: 'measure every run of ' + name for name in METRICS},
+                 exp5='measure the Experiment 5 sweep',
+                 exp6='measure Experiment 6, batching off and on')
+    for name in sorted(helps):
+        exp = commands.add_parser(name, help=helps[name])
+        exp.add_argument('--dir', help='the experiment folder, with runs/ (default: '
+                                       'experiments/{})'.format(name))
     args = parser.parse_args()
 
-    if args.command == 'exp5':
-        sys.exit(0 if analyze_sweep(args.dir or os.path.join(RESULTS, 'exp5')) else 1)
-    if args.command == 'exp6':
-        sys.exit(0 if analyze_batching(args.dir or os.path.join(RESULTS, 'exp6')) else 1)
     if args.command != 'check':
-        sys.exit(0 if analyze(args.command, args.dir or os.path.join(RESULTS, args.command))
-                 else 1)
+        base = args.dir or os.path.join(EXPERIMENTS, args.command)
+        if args.command == 'exp5':
+            ok = analyze_sweep(base)
+        elif args.command == 'exp6':
+            ok = analyze_batching(base)
+        else:
+            ok = analyze(args.command, base)
+        sys.exit(0 if ok else 1)
     try:
         report = check_history(*load_history(args.run))
     except (OSError, ValueError) as error:

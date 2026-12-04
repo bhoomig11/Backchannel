@@ -1,0 +1,25 @@
+Experiment 2: Crash recovery
+============================
+
+Goal:     A crashed server restarts from its persisted log and catches up with its
+          group, and no acknowledged write is lost, even if all 3 replicas crash at
+          once.
+Setup:    1 group, 10 clients at most 20 ops/s each, update-heavy mix, 100 channels, 45
+          s, logs of about 10^3, 10^4 and 10^5 entries. Kill a follower at 5 s and
+          restart it at 10 s; kill all 3 servers at 25 s and restart them at 30 s.
+
+Runs: 5 of each. Each value is the median [min, max] over the runs.
+
+Variant     Runs  Log entries                 Read the log    Catch up           Group window         Lost  Violations
+----------  ----  --------------------------  --------------  -----------------  -------------------  ----  ----------
+log-1000    5     1,534 [1,517, 1,539]        1 ms [1, 2]     224 ms [203, 240]  6.17 s [5.57, 6.20]  0     0
+log-10000   5     10,531 [10,521, 10,563]     9 ms [9, 10]    227 ms [208, 238]  6.07 s [5.57, 6.20]  0     0
+log-100000  5     100,541 [100,521, 100,552]  77 ms [75, 83]  233 ms [221, 269]  6.08 s [6.07, 6.18]  0     0
+
+Read the log and Catch up: the restarted follower, from its own log.
+
+Expected: Restart time grows linearly with the log, because there are no snapshots.
+Success:  The restarted follower catches up, all replicas end with identical logs, and
+          after the whole-group crash no acknowledged message is lost.
+
+Result:   MET

@@ -5,3 +5,10 @@ build/
 logs/
 CLAUDE.md
 results/
+!experiments/*/report.pdf
+!plan-report.pdf
+!final-report.pdf
+experiments/*/runs/
+reruns/
+.venv/
+__pycache__/
