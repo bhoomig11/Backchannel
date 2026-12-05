@@ -489,9 +489,9 @@ must be in your home folder (all Khoury machines share it).
   failover, run `scripts/cluster.sh kill` and `restart` on a server while `chat ... loop` runs.
   ```
   scripts/cluster.sh start clusters/local-6.txt
-  S=$(scripts/cluster.sh args clusters/local-6.txt)
-  build/bin/chat $S post general alice "hello"
-  build/bin/chat $S load general
+  SERVER_ARGS=$(scripts/cluster.sh args clusters/local-6.txt)
+  build/bin/chat $SERVER_ARGS post general alice "hello"
+  build/bin/chat $SERVER_ARGS load general
   scripts/cluster.sh stop clusters/local-6.txt     # always stop the servers
   ```
 + *Rerun the experiments.* `experiments/hosts.conf` names 9 server machines and 3 more client

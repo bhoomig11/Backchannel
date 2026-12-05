@@ -83,21 +83,21 @@ A cluster file lists one server on each line, as `id:group:host:port`. `clusters
    ```
    scripts/cluster.sh start clusters/local-6.txt
    ```
-2. Get the server list for the clients (in zsh, use `${=S}` instead of `$S`):
+2. Save the server list in a variable. Every client command needs it. In zsh, write `${=SERVER_ARGS}` instead of `$SERVER_ARGS`:
    ```
-   S=$(scripts/cluster.sh args clusters/local-6.txt)
+   SERVER_ARGS=$(scripts/cluster.sh args clusters/local-6.txt)
    ```
 3. Post messages and load a channel:
    ```
-   build/bin/chat $S post general alice "hello"
-   build/bin/chat $S post general bob "hi alice"
-   build/bin/chat $S load general
+   build/bin/chat $SERVER_ARGS post general alice "hello"
+   build/bin/chat $SERVER_ARGS post general bob "hi alice"
+   build/bin/chat $SERVER_ARGS load general
    ```
 4. See failover. Start a loop of posts in a second terminal, then crash a server and restart it:
    ```
    # in a second terminal, in the project folder
-   S=$(scripts/cluster.sh args clusters/local-6.txt)
-   build/bin/chat $S loop general alice 100                 # one post every 200 ms
+   SERVER_ARGS=$(scripts/cluster.sh args clusters/local-6.txt)
+   build/bin/chat $SERVER_ARGS loop general alice 100       # one post every 200 ms
 
    # in the first terminal
    scripts/cluster.sh kill clusters/local-6.txt 0            # kill -9 server 0
@@ -122,9 +122,9 @@ The steps are the same. Use a cluster file with one server on each machine. `clu
 
 ```
 scripts/cluster.sh start clusters/khoury-6.txt
-S=$(scripts/cluster.sh args clusters/khoury-6.txt)
-build/bin/chat $S post general alice "hello"
-build/bin/chat $S load general
+SERVER_ARGS=$(scripts/cluster.sh args clusters/khoury-6.txt)
+build/bin/chat $SERVER_ARGS post general alice "hello"
+build/bin/chat $SERVER_ARGS load general
 scripts/cluster.sh stop clusters/khoury-6.txt
 ```
 
