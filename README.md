@@ -48,33 +48,23 @@ Each experiment folder, for example `experiments/exp1/`, has:
 
 ## 3. Install and compile on the Khoury Linux cluster
 
-You need a Khoury account. The Khoury machines already have everything that the project needs: g++ 8.5, make, bash, ssh and Python 3.6. The experiment script installs matplotlib itself (step 5.2).
-
-1. Log in to a Khoury Linux machine, for example linux-081, and go to the project folder. Keep the project folder in your home folder: all Khoury machines share it, so the servers on the other machines use the same programs.
+1. Log in to a Khoury Linux machine, for example linux-081. Keep the project folder in your home folder: all Khoury machines share it, so the servers on the other machines use the same programs.
    ```
-   ssh <user>@login.khoury.northeastern.edu
    ssh linux-081.khoury.northeastern.edu
    cd <project folder>
    ```
-2. Set up passwordless ssh between the Khoury machines. Do this one time. Your home folder is shared by all Khoury machines, so one key serves all of them. If you already have a key in `~/.ssh/id_ed25519`, do not make a new one; do only the second and third commands.
+2. Set up passwordless ssh between the Khoury machines, one time. If you already have `~/.ssh/id_ed25519`, skip `ssh-keygen`.
    ```
-   ssh-keygen -t ed25519            # press Enter at each question: no passphrase
+   ssh-keygen -t ed25519            # no passphrase
    cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys
    chmod 600 ~/.ssh/authorized_keys
+   ssh linux-071.khoury.northeastern.edu hostname   # must print the name, with no password
    ```
-   Make sure that it works. This command must print the name of the other machine and ask for no password:
-   ```
-   ssh linux-071.khoury.northeastern.edu hostname
-   ```
-3. Check the compiler. The version must be 8.5 or later:
-   ```
-   g++ --version
-   ```
-4. Compile:
+3. Compile, one time:
    ```
    make
    ```
-   This makes 4 programs in `build/bin/`: `server`, `chat`, `workload` and `fault`. Run `make` one time only: the home folder is shared, so every machine uses the same programs. `make clean` deletes them.
+   This makes 4 programs in `build/bin/`: `server`, `chat`, `workload` and `fault`. `make clean` deletes them.
 
 The code also compiles on other Linux machines and on macOS with a C++17 compiler.
 
@@ -128,6 +118,8 @@ scripts/cluster.sh stop clusters/khoury-6.txt
 
 `run-experiments.sh` reruns the experiments of the final report on several Khoury machines. For each experiment, it starts the servers, runs the workload, injects the faults, checks the history, and writes `summary.txt` and `report.pdf`.
 
+The script has two modes. **Quick mode** (the default) runs each variant of each experiment one time. **Full mode** (`--full`) runs each variant 5 times, and Experiment 5 at 1, 2, 4, …, 128 clients, as in the final report.
+
 | Experiment | What it tests | Quick mode | Full mode |
 |---|---|---|---|
 | `exp1` | Replication and failover: a leader crash, a follower crash, a leader partition | about 2 min | about 10 min |
@@ -145,7 +137,7 @@ We measured the quick-mode times on Khoury on 2026-12-04. The full-mode times ar
 Open `experiments/hosts.conf`. It names 9 server machines (`SERVERS`) and 3 more client machines (`CLIENTS`).
 
 - Experiments 1–4 and 6 use the first 3 servers. Experiment 5 uses all 9 servers, and 1 (quick mode) or 3 (full mode) client machines.
-- Use machines that are up and that few other people use. Replace a machine that fails the check (step 5.2).
+- Use machines that are up and that few other people use. Replace a machine that fails the check (section 5.2).
 - Run the script on a machine that is not in `SERVERS` or `CLIENTS`, for example linux-081. This machine also runs clients.
 
 ### 5.2 Run
@@ -154,11 +146,9 @@ Open `experiments/hosts.conf`. It names 9 server machines (`SERVERS`) and 3 more
 ./run-experiments.sh all              # all experiments, quick mode
 ./run-experiments.sh exp1             # one experiment
 ./run-experiments.sh exp1 exp3        # some experiments
-./run-experiments.sh --full exp5      # full mode: 5 runs of each, as in the report
+./run-experiments.sh --full exp5      # one experiment, full mode
 ./run-experiments.sh --out DIR all    # write the results to DIR, not to reruns/
 ```
-
-**Quick mode** runs every experiment and every variant one time. **Full mode** (`--full`) runs each variant 5 times, and Experiment 5 at 1, 2, 4, …, 128 clients, as in the final report.
 
 The script does these steps:
 
@@ -183,7 +173,7 @@ The results go to `reruns/`, with the same layout as `experiments/`. A rerun nev
 - `reruns/exp1/data/`: the numbers, in CSV files.
 - `reruns/exp1/runs/<variant>/run-<n>/`: the files of each run: the client operation log, the fault times (`events.log`), the server logs, and `driver.log`, every command that the driver ran.
 
-Quick mode runs each variant one time, so its numbers vary more than the numbers in the final report. Compare them with `experiments/<exp>/summary.txt`.
+Quick-mode numbers come from one run, so they vary more than the numbers in the final report. Compare them with `experiments/<exp>/summary.txt`.
 
 Our results, from full mode:
 
@@ -215,14 +205,10 @@ scripts/analyze.py check reruns/exp1/runs/leader-crash/run-1                    
 
 | Problem | What to do |
 |---|---|
-| `ssh <host>: FAILED` | Do step 3.4 again. If the machine is down, replace it in `experiments/hosts.conf`. |
+| `ssh <host>: FAILED` | Do step 2 of section 3 again. If the machine is down, replace it in `experiments/hosts.conf`. |
 | `port <host>:<port>: IN USE` | Servers of an earlier run may still run: `scripts/cluster.sh stop build/clusters/g3.txt`. If another user has the port, change `PORT_BASE` in `experiments/hosts.conf`. |
 | `this machine is in SERVERS` | Log in to a machine that is not in `SERVERS` and run the script there. |
 | `the venv setup failed` | The machine cannot download matplotlib. The experiments still run and write `summary.txt` and the CSV files. Make the PDFs on another computer (section 5.4). |
 | A run says `failed: ...` | Read `driver.log` and the server logs in that run's folder. A busy machine can make a run fail; replace it and run the experiment again. |
 | Servers still run after a crash of the script | `scripts/cluster.sh stop build/clusters/g3.txt` stops all 9 servers (use `g1.txt` if you have only 3). |
 | Free the disk space on the servers | The servers keep their data in `/tmp/$USER/backchannel*` on each machine. `stop` deletes the data. The pre-filled backups stay in `/tmp/$USER/backchannel-backups/` for the next run. To delete them, run `ssh <host> rm -rf /tmp/$USER/backchannel-backups` for each server machine. |
-
-## License
-
-MIT. See `LICENSE`.

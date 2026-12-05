@@ -48,6 +48,7 @@
 #show figure.caption: set text(size: 9.5pt)
 #show figure.where(kind: table): set figure.caption(position: top)
 #show table: set text(size: 9.5pt)
+#show table: set par(justify: false)
 #set table(stroke: none, inset: (x: 5pt, y: 3.5pt))
 #show table.cell.where(y: 0): set text(weight: "bold")
 // Terms lists render like the report's bullet lists: same indent and marker. Code-style terms
@@ -67,27 +68,24 @@
 
 = Overview
 
-Backchannel is the storage layer of an in-house chat app: a key-value store in which each chat
-channel is one key. A hash splits the keys across shard groups of 3 servers, and each group
-replicates its keys with Raft @raft, so the store survives crashes and keeps every history
-consistent. We built it in C++17 and tested it on the Khoury Linux cluster. Every correctness goal
-is met; 3 groups reach 2.32#sym.times the throughput of one, under our 2.5#sym.times target.
+Backchannel is a sharded key-value store for a chat app: each channel's history is one key, and
+each group of 3 servers replicates its keys with Raft @raft. We wrote it in C++17 and tested it on the Khoury Linux cluster, with up to 9 servers in 3 groups.
 
 = Goals <sec-goals>
 
-The chat app should use Backchannel like one storage server, without its limits: it keeps serving
-through crashes, loses no acknowledged message, stores each message once, always returns an
-up-to-date history, and scales with more shard groups. Batching was a stretch goal.
+The chat app should use Backchannel as if it were one server that never fails: no acknowledged
+message is lost, each message is stored once, reads return the latest history, and more groups
+give more capacity. Batching was a stretch goal. @tab-achieve lists each goal's target and our
+result.
 
 = Design and implementation <sec-design>
 
 == Architecture
 
-@fig-arch shows the implementation. Each chat server links the client library, which hashes a
-channel's key to a shard group and sends the request to that group's leader. Each group is 3
-server processes that replicate one Raft log. There is no central master. Every process gets the
-same list of servers (`id:group:host:port`) from one cluster file, so every process computes the
-same key-to-group map. The protocol code is shared by all processes.
+@fig-arch shows the parts. The chat app's servers call the Backchannel client library. The library
+hashes each channel's key to choose a shard group and sends the request to that group's leader.
+The leader handles all requests for the group's keys and copies each write to the other two
+servers, the followers. Servers reject keys of other groups. Every process reads the same server list from one cluster file, so there is no central coordinator.
 
 #figure(
   cetz.canvas(length: 1mm, {
@@ -131,7 +129,7 @@ same key-to-group map. The protocol code is shared by all processes.
     arrow((76.5, -31), (76.5, -36))
     arrow((98, -23), (102, -23))
     arrow((76.5, -46), (76.5, -51))
-    label((78.5, -48.5), "west", [replicate, read barrier])
+    label((78.5, -48.5), "west", [replicate, read round])
     arrow((76.5, -66), (76.5, -71))
     label((78.5, -68.5), "west", [apply])
     arrow((113, -66), (113, -71))
@@ -171,117 +169,22 @@ same key-to-group map. The protocol code is shared by all processes.
   placement: auto,
 ) <fig-arch>
 
-== Code structure
+== Client library <sec-client>
 
-#figure(
-  table(
-    columns: (auto, 1fr),
-    align: (left, left),
-    rule,
-    table.header[Part][Files and role],
-    midrule,
-    [Protocol], [`src/protocol/`: sockets with timeouts (`socket`, `listener`, `connector`),
-      framing and the client codec (`messages`), the Raft and fault-control codecs
-      (`raft_messages`, `fault_messages`), big-endian encoding (`wire.h`), the config parser
-      (`config`) and the key hash (`shard.h`)],
-    [Client library], [`src/client/`: routing, leader cache, retries and sequence numbers
-      (`client`), the chat message record (`record`) and the workload log format (`op_log`)],
-    [Server], [`src/server/`: the process (`main.cpp`), connections and dispatch (`server`), the
-      request rules (`handler`), Raft (`raft`), the persistent log (`raft_log`), the state
-      machine and store (`state_machine`, `store`) and fault injection (`fault_injector`)],
-    [Tools], [`src/tools/`: the chat CLI (`chat`), the workload client (`workload`) and the
-      fault tool (`fault`)],
-    [Scripts], [`scripts/`: `cluster.sh` (start, stop, crash and restart servers over ssh),
-      `experiment.py` (the experiment driver), `analyze.py` (the history checker and the
-      analysis) and `report.py` (the text summary and the PDF report)],
-    [Experiments], [`run-experiments.sh` (one command to rerun the experiments),
-      `experiments/hosts.conf` (the machines), and per experiment `data/`, `summary.txt` and
-      `report.pdf` (our results)],
-    rule,
-  ),
-  caption: [Code structure.],
-) <tab-code>
-
-== Wire protocol
-
-- *Framing.* Every message is a big-endian 32-bit length, then the payload, at most 4~MiB.
-  The first payload byte is the message type: client request, client response, the four Raft
-  messages, or fault control. A longer frame is treated as corrupt, and the receiver closes the
-  connection.
-- *Encoding.* All integers are big-endian, written byte by byte. Strings are a 32-bit length,
-  then the bytes. The decoders are strict: they reject an unknown type or enum value, a
-  truncated field and trailing bytes.
-- *Request:* client id, sequence number, operation, key, value. *Response:* client id, sequence
-  number, status, the replying server's id and group id, an optional hint (a server id), and the
-  value.
-- *Statuses:* `OK`, `NOT_FOUND`, `TOO_LARGE`, `NOT_LEADER` (with a hint if the leader is known),
-  `WRONG_GROUP`, and `HISTORY_TOO_LARGE` (a history that does not fit in one frame).
-- *Message record.* A chat message is stored as a self-delimiting record: sender length, text
-  length, client id, sequence number, sender, text. The header is 19 bytes, and a record is at
-  most 256 bytes. A history is records back to back. The server never parses records.
-- *Key hash.* FNV-1a-64 over the key bytes, then `h ^= h >> 32`, then modulo the number of
-  groups. The fold matters: the lowest bit of FNV-1a depends only on the lowest bits of the
-  bytes, so without it, `mod 2` sent all of 1,000 test keys to one group.
-
-== Client library
-
-- Each client has a random 64-bit id and at most one outstanding request. The sequence number
-  starts at 1 and grows only for a new request. A retry reuses it.
-- The client sends a request to the last leader it saw in the key's group, or else to any server
-  of the group. It keeps one connection to each server and reuses it.
-- *Retries.* Each attempt waits at most 1~s. On a timeout or a closed connection, the client
-  tries the next server of the group. On `NOT_LEADER` with a hint, it goes to the hint at once.
-- *No retry storms.* Before it goes back to a server that failed since its last wait, the client
-  waits 500~ms, one election timeout. Without this, a follower that still named a dead leader
-  made one test client open 45,300 connections in 1.9~s.
-- After 10~s of retries, the library reports `unknown`: the request may or may not have taken
-  effect.
-- A reply from another group, or `WRONG_GROUP`, fails the request at once.
-- A reply carries the request's client id and sequence number, so the client skips a late
-  reply to an earlier request on the same connection.
+Each client sends one request at a time, with a sequence number; a retry reuses the number. The
+client remembers each group's leader. If an attempt gets no reply within 1~s, the client tries
+another server of the group. It waits 500~ms before it retries a server that just failed, and it gives up after 10~s, reporting
+the write as `unknown`.
 
 == Server
 
-Each server is one process. It listens on one port for clients, peers and the fault tool, and
-dispatches each frame by its type byte. @tab-threads lists its threads.
-
-#figure(
-  table(
-    columns: (auto, 1fr),
-    align: (left, left),
-    rule,
-    table.header[Thread][Role],
-    midrule,
-    [Connection (one per socket)], [Reads a frame, runs the request rules, waits for the
-      commit or read, writes the reply. Also handles incoming Raft RPCs.],
-    [Ticker], [Every 10~ms, starts an election if the randomized 250--500~ms timeout has
-      passed.],
-    [Peer (one per peer)], [Owns the connection to one peer. Sends `RequestVote` as a candidate,
-      and `AppendEntries` as the leader: at once for new entries or a read round, else every
-      50~ms as a heartbeat.],
-    [Applier], [Applies committed entries in log order to the state machine and wakes the
-      waiting connection threads.],
-    [Flusher (`--batch` only)], [Writes all pending client entries to the leader's log with one
-      `fsync`.],
-    rule,
-  ),
-  caption: [Server threads.],
-) <tab-threads>
-
-- *One mutex* guards the Raft state, the store and the dedup table. With one lock there is no
-  lock order, so Raft and the store cannot deadlock. No thread holds it during network I/O.
-- *Request rules* (`Handler`), in order: the key's group (else `WRONG_GROUP`), the value size
-  (else `TOO_LARGE`), leadership (else `NOT_LEADER` and a hint), then the operation.
-- *Timeouts.* Every accepted socket has a 30~s idle timeout, and every client socket a 1~s
-  timeout. Peer connections use 100~ms for connect and for each RPC, well under the election
-  timeout. No socket can block forever.
-- *Flags.* `--batch` turns on batching. `--no-dedup`, `--unsafe-reads` and `--reply-loss` are
-  only for the control runs of Experiments 3 and 4.
+Each server runs one thread per connection, plus background threads for elections, replication
+and applying writes. One mutex protects all shared state, so the threads cannot deadlock.
 
 == Raft
 
-The implementation follows Figure 2 of the Raft paper @raft. @fig-paths shows how an `Append`
-and a `Get` move through the threads of a leader.
+We implemented Raft from the Raft paper @raft. A log entry is committed once 2 of the 3 servers store it, and applied once it is in the store. @fig-paths shows the write
+and read paths.
 
 #figure(
   cetz.canvas(length: 1cm, {
@@ -310,253 +213,139 @@ and a `Get` move through the threads of a leader.
 
     section(-0.55, [Write])
     msg(-1.0, 0, 1, [`Append(k, v)`, client id, seq])
-    msg(-1.6, 1, 2, [rules pass, not applied: `replicate`])
-    note(-2.2, 2, [append to `raft.log`, `fsync` (`--batch`: the flusher)])
+    msg(-1.6, 1, 2, [checks pass, not a duplicate])
+    note(-2.2, 2, [append to the log, `fsync`])
     msg(-2.8, 2, 3, [peer thread: `AppendEntries`])
     note(-3.4, 3, [append, `fsync`])
     msg(-4.0, 3, 2, [success, match index], dash: "dashed")
-    note(-4.6, 2, [a majority stores it: commit; the applier applies it])
+    note(-4.6, 2, [a majority stores it: commit, then apply])
     msg(-5.2, 2, 1, [applied, same term], dash: "dashed")
     msg(-5.8, 1, 0, [`OK`], dash: "dashed")
 
     section(-6.35, [Read])
     msg(-6.8, 0, 1, [`Get(k)`])
-    msg(-7.4, 1, 2, [rules pass: read barrier])
-    note(-8.0, 2, [own-term entry committed; readIndex #sym.arrow.l commitIndex; new round])
+    msg(-7.4, 1, 2, [checks pass: read round])
+    note(-8.0, 2, [note the commit index; start a new read round])
     msg(-8.6, 2, 3, [peer thread: `AppendEntries` (round)])
     msg(-9.2, 3, 2, [any reply in this term], dash: "dashed")
-    note(-9.8, 2, [a majority acked the round; applied #sym.gt.eq readIndex])
+    note(-9.8, 2, [a majority confirmed; applied up to the noted index])
     msg(-10.4, 2, 1, [ok], dash: "dashed")
     msg(-11.0, 1, 0, [`OK`, the history from the store], dash: "dashed")
   }),
-  caption: [Write and read paths through the threads of a leader. Solid arrows are requests or
-    calls; dashed arrows are replies or wake-ups.],
+  caption: [Write and read paths through a leader's threads. Solid: requests or calls. Dashed: replies.],
   placement: auto,
 ) <fig-paths>
 
-- *Election.* Randomized 250--500~ms timeouts and 50~ms heartbeats. A vote needs a log at least
-  as up-to-date as the voter's (Section 5.4.1). A leader that steps down resets its election
-  timer, so a deposed leader does not disrupt the new one at once.
-- *Replication.* The leader appends a client's `Append` to its log (with `fsync`) and wakes the
-  peer threads. Each peer thread sends the entries its follower lacks. A follower stores new entries (with `fsync`) before it replies. On a mismatch,
-  its reply carries a conflict hint (its log length, or the conflicting term and its first
-  index), so the leader backs up by a term at a time, not an entry at a time.
-- *Commit.* The leader commits the highest index that a majority stores, counting only entries
-  of its own term (Section 5.4.2). A new leader appends a no-op entry, so entries of earlier
-  terms commit without waiting for a client write.
-- *Apply.* Only the applier thread writes the store, and only committed entries, in log order.
-  An uncommitted entry can still be removed by a new leader, and the store has no undo.
-- *Commit wait.* The connection thread waits up to 900~ms, under the client's 1~s attempt
-  timeout. If the entry at its index is applied and still has its term, the reply is `OK`. If
-  leadership changed, the reply is `NOT_LEADER`. On a timeout, the server closes the connection
-  without a reply, and the client retries with the same sequence number.
+- *Election.* A follower that hears from no leader for a random 250--500~ms starts an election.
+- *Replication.* The leader saves each write to its log and sends it to the followers. It commits
+  the write once a majority has saved it. Servers apply only committed entries, in log order, so
+  every server builds the same store.
+- *Reply.* The leader replies after the write is applied. If it cannot commit within 900~ms, for
+  example because a partition cuts it off, it closes the connection, and the client retries
+  elsewhere.
 
-== Persistence
+== Storage on disk
 
-- *Where.* Each server keeps its data on the local disk of its own machine
-  (`/tmp/$USER/backchannel/server-<id>/`), never on the NFS home folder.
-- *`raft.log`* is append-only. Each record is a length, a CRC32 and the entry. The whole log is
-  also in memory. On a conflict, the file is truncated at the record's offset.
-- *`raft.state`* holds the current term and vote. It is written to a temporary file, synced,
-  renamed over the old file, and the folder is synced. So a log truncation can never lose the
-  term or the vote.
-- *`fsync`* runs before a reply to a client, before a follower acknowledges entries, and before
-  a vote or a new term is acknowledged, as Figure 2 requires.
-- *Recovery.* On restart, the server reads records until the first bad one (a short header, a
-  bad length, a short body or a wrong CRC) and truncates the file there, which removes a torn
-  last write. It does not apply the log at once: the applier rebuilds the store and the dedup
-  table as the leader's commit index covers the entries.
-- *Fail-stop.* A failed write or `fsync` stops the server, because its disk state is then
-  unknown.
+Each server saves its log and Raft state on its local disk, and calls `fsync` before it
+acknowledges anything. On restart, it drops a partly written last record and rebuilds its store
+from the log.
 
 == Exactly-once writes
 
-- Log entries carry the request's (client id, sequence number). The state machine keeps a dedup
-  table, `client id -> last applied sequence number`.
-- *Check at apply time.* A client has one request outstanding, and a retry keeps its sequence
-  number. So an `Append` at or below the last applied number is a duplicate, and the state
-  machine skips it. Every replica applies the same log in the same order, so all replicas make
-  the same decision, and a new leader inherits the same table.
-- *Check before proposing.* If the leader has already applied the sequence number, it replies
-  `OK` at once and logs nothing. This only keeps retries out of the log; the apply-time check
-  gives correctness.
-- *A deviation from the paper.* The table keeps only the last sequence number, not the reply
-  (Section 8 keeps the reply), because an applied `Append` always replies `OK`.
-- `--no-dedup` turns off both checks. It is the control for Experiment 3.
+Each log entry carries the client id and sequence number of its request. Each server records the
+last sequence number that it applied for each client and skips any entry at or below it. So a
+retried write is stored once (dedup, as in Ongaro's thesis @ongaro, Section 6.3).
 
 == Linearizable reads
 
-A `Get` follows the read-only protocol of Section 8 of the Raft paper @raft. It does not use
-leases, because leases depend on clocks.
-
-+ The leader waits until the entry at its commit index is from its own term (its no-op). Then it
-  records `readIndex = commitIndex`.
-+ The read takes a new heartbeat round number and wakes the peer threads. A reply in the
-  leader's term, success or failure, acknowledges the round. The read waits for a majority,
-  the leader included. All reads that wait for the same send share its round.
-+ The read waits until the applied index reaches `readIndex`, then reads the store.
-
-A deposed leader never completes step 2: it learns a higher term and steps down, or it gets no
-replies and times out. `--unsafe-reads` skips only step 2. It is the control for Experiment 4.
+A leader that a partition has cut off may not know that a new leader exists, and could return old
+data. So before each `Get`, the leader notes its commit index and sends a round of heartbeats (the
+read round). When a majority confirms that it is still the leader, and it has applied up to the
+noted index, it reads (thesis, Section 6.4). Many reads share one round.
 
 == Batching
 
-`--batch` turns on the stretch goal. Without it, each `AppendEntries` carries one entry and the
-leader does one `fsync` per client entry. With it:
+With batching on, the leader writes all pending entries to disk with one `fsync`, and sends each
+follower all the entries that the follower lacks in one message, up to 1~MiB (thesis, Section
+10.2.2). Batching is a server option, off by default.
 
-- The leader adds client entries to a pending list instead of the log. The flusher thread
-  writes the whole list with one `fsync`. Entries that arrive during that `fsync` form the next
-  batch.
-- Each `AppendEntries` carries up to 1~MB of entries, and the follower stores them with one
-  `fsync`.
+== Faults and test tools
 
-== Fault injection
-
-Faults act in each server's RPC layer, below Raft, so Raft and the request rules see only
-messages that never arrive. The fault tool (`build/bin/fault`) sets them with a control message.
-
-- *Partition.* The server drops all Raft traffic to and from the named peers, in both
-  directions. Client requests still reach a partitioned old leader, which Experiment 4 needs.
-- *Reply loss.* The server handles a client request, then skips the reply with a given
-  probability. For Experiment 3, the server flag `--reply-loss` sets it for the whole life of
-  the process, so a restart does not end it, as with a real lossy network.
-- *Crash.* `cluster.sh kill` sends `kill -9`; `restart` starts the server again on its data.
-- *Heal.* A message with no peers and a zero rate clears both faults.
-
-== Evaluation tools
-
-- *Workload client* (`build/bin/workload`). N closed-loop client threads, each with its own
-  client library. Each picks a channel uniformly, then a `Get` or an `Append` by the mix. It
-  logs one line per operation: its token (client id, sequence number), channel, start and end
-  times, outcome, attempts and, if asked, every message token a `Get` returned.
-- *Experiment driver* (`scripts/experiment.py`). It starts the cluster from a backup of
-  pre-filled data directories (a copy taken while all servers are stopped, not a Raft snapshot),
-  runs the workload, follows the experiment's fault timeline, heals, takes a final read of every
-  channel and collects all logs into one folder per run.
-- *History checker* (`scripts/analyze.py check`). For each channel, it takes the longest read as
-  the message order, and checks the six rules of the plan: every read is a prefix of the order; a
-  read includes every `Append` acknowledged before it started; a later read returns at least as
-  much as an earlier one; a read has no message whose `Append` started after the read ended; an
-  `Append` acknowledged before another started comes first; and every message appears at most
-  once, with every acknowledged one in the final read.
-- *Analysis* (`scripts/analyze.py exp1`--`exp6`). It writes one row per run (`runs.csv`) and
-  one row per variant (`summary.csv`: median, minimum and maximum over the runs, and whether the
-  variant passed the experiment's rule, with the problems if not).
-- *Reports* (`scripts/report.py`). It turns the CSV files of an experiment into a text summary
-  (`summary.txt`) and a PDF with tables and graphs (`report.pdf`).
-- *One command* (`run-experiments.sh`). It checks the machines in `experiments/hosts.conf`,
-  builds, writes the cluster files, and for each experiment runs the driver, the analysis and
-  the report. Quick mode runs each variant once; `--full` repeats our 5 runs.
+- *Fault tool.* It makes a server drop Raft messages to chosen peers (a partition) or skip a share
+  of its client replies. The scripts crash servers with `kill -9` and restart them.
+- *Workload client.* It runs N client threads. Each thread sends its next request when the last one
+  completes, and logs each operation with its start and end times.
+- *Experiment driver.* It restores the same starting data, runs the workload, injects faults on a
+  schedule and collects the logs.
+- *History checker.* It checks six rules on each run's logs: (1) the reads of a channel agree on
+  one message order; (2) no read is stale; (3) no read returns less than an earlier read; (4) no
+  read returns a later write; (5) messages appear in the order their writes were acknowledged;
+  (6) no message is lost or stored twice.
 
 = Assumptions and justifications <sec-assumptions>
 
-== Assumptions
-
-- *Failures are crash-recover, not Byzantine.* Any number of servers can crash at once. A group
-  serves only while a majority is up: Backchannel prefers consistency to availability.
-- *The network can lose, delay, duplicate and reorder messages, and can partition.* Raft
-  tolerates all of these. The fault injector produces partitions and lost replies.
-- *Each server's disk is local and survives a process crash.* The NFS home folder is shared and
-  slow to `fsync`, so no Raft data goes there. A server id always restarts on the same machine.
-- *The configuration is fixed at startup.* One cluster file gives every process the same server
-  list. Membership changes and resharding are out of scope.
-- *A client has at most one request outstanding, and a retry keeps its sequence number.* A
-  restarted client takes a new random id, so it counts as a new client.
-- *Clocks are not trusted.* Reads use a heartbeat round, not leases. The experiments compare only
-  times from one machine's clock.
-
-== Design choices
-
-- *Threads and one mutex, not an event loop.* With one lock there is no lock order, so Raft and
-  the store cannot deadlock. An event loop would be faster but needs much more code.
-- *The log first, the store last.* Only committed entries reach the store, in log order. An
-  uncommitted entry can still be removed by a new leader, and the store has no undo.
-- *Fail-stop on a disk error.* After a failed write or `fsync`, the disk state is unknown, so the
-  server exits instead of risking a broken promise.
-- *A dedup table of one number per client.* Because a client has one request outstanding, the
-  last applied sequence number finds every duplicate. The reply need not be kept, because an
-  applied `Append` always replies `OK`.
-- *Timeouts in order.* The election timeout is 250--500~ms, not the paper's 150--300~ms, to stay
-  well above the 100~ms peer timeout and the `fsync` time. The commit wait (900~ms) stays under
-  the client's 1~s attempt timeout, so the server never answers a client that has gone.
-- *A 500~ms wait before a client returns to a failed server.* Without it, a stale hint made one
-  client open 45,300 connections in 1.9~s. The cost: a new leader is found up to 500~ms later.
-- *The whole history in one reply.* A `Get` is one key and one reply, and the server never parses
-  records. The largest history in our runs, 1,720 messages (about 150~KB), is far under the
-  4~MiB frame; pagination is future work. Read latency grows with the history.
-- *One `fsync` per entry by default.* This is the slow, simple baseline. Batching (#link(<sec-exp6>)[Experiment 6])
-  measures what grouping the writes buys.
+- Servers fail by crashing and may restart. A group serves requests only while 2 of its 3 servers
+  are up: we chose consistency over availability.
+- The network can lose, delay or reorder messages, and can partition. We tested only partitions and
+  lost replies, not delay or reordering.
+- A server's local disk keeps its data across a crash. We avoid shared NFS, where `fsync` is slow.
+- The server list is fixed: there are no membership changes and no resharding.
+- A client sends one request at a time, so one sequence number per client is enough for dedup.
+- Clocks are not synchronized, so reads use the read round, not leases.
+- One thread per connection and one mutex is the simplest design to get right. We did not compare
+  it with an event loop.
+- The election timeout (250--500~ms, against 150--300~ms in the paper) leaves room for a disk
+  flush. The server's 900~ms limit ends before the client's 1~s timeout.
+- A `Get` returns the whole history. Our largest history (about 150~KB) is far below the 4~MiB
+  message limit, but `Get` latency grows with the history.
 
 = Achievements and underachievement <sec-achieve>
 
-All six experiments ran on the Khoury cluster, 5 runs each. Every run that is not a control has
-0 checker violations and ends with identical replicas, and both controls show their effect in
-every run. @tab-achieve sums up each goal; @sec-eval has the details. One command,
-`run-experiments.sh`, reruns all of it; its quick mode reproduced every result in about 30
-minutes.
+We ran each experiment 5 times on the Khoury cluster. In Experiments 1--4 and the batching rerun
+of Experiment 4, every normal run passed the checker and ended with identical replicas, and every
+control run showed the failure that it targets. We also ran every experiment once more with `run-experiments.sh`, with the same results.
 
 #figure(
   table(
-    columns: (auto, 1fr, auto),
-    align: (left, left, left),
+    columns: (auto, 1fr, 1fr, auto),
+    align: (left, left, left, left),
     rule,
-    table.header[Goal][Result][Met],
+    table.header[Goal][Target][Result][Met],
     midrule,
-    [Replication and failover], [Writes stop for 0.55~s after a leader crash and 0.95~s after a
-      leader partition, under the 2~s limit; no message lost], [Yes],
-    [Crash recovery], [A restarted follower always catches up; no acknowledged message lost
-      after the whole group crashed], [Yes],
-    [Exactly-once writes], [0 duplicates with dedup; about 168 extra copies per run without it],
-      [Yes],
-    [Linearizable operations], [0 violations over about 6,800 checked reads per run; about 325
-      stale reads per run without the heartbeat round], [Yes],
-    [Sharding], [3 groups reach 2.32#sym.times the throughput of one; the target was
-      2.5#sym.times], [Partly],
-    [Batching (stretch)], [3.77#sym.times the throughput at 32 clients, still 0 violations],
-      [Yes],
+    [Failover], [Writes resume within 2~s of a leader crash; no acknowledged message lost],
+      [0.55~s after a crash, 0.95~s after a partition; none lost], [Yes],
+    [Crash recovery], [A restarted follower catches up; none lost in a whole-group crash], [Caught up in every run; none lost], [Yes],
+    [Exactly-once writes], [No duplicates under 20% reply loss], [0 duplicates; 168 extra copies
+      per run without dedup], [Yes],
+    [Linearizable reads], [No checker violation], [0 in about 6,800 checked reads per run; about
+      325 stale reads per run without the read round], [Yes],
+    [Sharding], [3 groups: at least 2.5#sym.times one group], [2.32#sym.times],
+      [Partly],
+    [Batching (stretch)], [More throughput, no violations], [3.77#sym.times at 32 clients; 0
+      violations], [Yes],
     rule,
   ),
-  caption: [Goals and results.],
+  caption: [Goals, targets and results.],
 ) <tab-achieve>
 
-*Sharding fell short.* Throughput grows with the groups, but not enough. We found two causes,
-and a third we could not explain (#link(<sec-exp5>)[Experiment 5]):
+*Sharding fell short* mainly because each of several groups handles only about 80% of what one
+group handles alone, for reasons we did not find. The uneven key spread costs little (2.96#sym.times).
 
-- The hash does not split the 3,000 keys evenly: the busiest group gets 34.2% of them, which
-  caps 3 groups at 2.92#sym.times.
-- The sweep doubles the clients, so the 3-group peak falls between 64 and 128 clients.
-- When groups share the client machines, each does about 80% of what one group does alone. The
-  groups and the client machines are not the limit; we did not find the cause.
-
-*Known limitations.*
-
-- Throughput falls after the peak: the leader wakes every waiting request thread after each
-  applied entry. Waking only the thread whose entry is applied would fix this.
-- Restart time grows with the log, because there are no snapshots (about 0.8~#sym.mu\s per
-  entry).
-- Without batching, a follower that is far behind catches up one entry per round trip.
-- A `Get` returns the whole history, so its latency grows with the channel.
+*Limitations.* There are no snapshots, so restart time grows with the log. Throughput falls past
+the peak, and we did not confirm the cause. The table of client sequence numbers never shrinks. We
+did not test message delay, duplication or reordering.
 
 = Changes from the plan <sec-changes>
 
-- *Batching, the stretch goal, was built and evaluated* (#link(<sec-exp6>)[Experiment 6]).
-- *Load for Experiments 1--4.* The plan fixed only Experiment 4's load. All four use 10
-  closed-loop clients at most 20 operations a second each, so their numbers compare.
-- *Channel counts.* Experiments 1 and 3 use 10 channels, Experiment 2 uses 100 (so a `Get`
-  stays near 85~KB with a log of 10#super[5] entries), Experiment 4 uses 3 (as planned), and
-  Experiments 5 and 6 use 3,000.
-- *Experiment 3.* The reply loss is a server flag for the whole run, not a runtime fault, so a
-  restarted leader keeps losing replies, as a real network would.
-- *Experiment 4.* 2 of the 10 clients only read. With only update-heavy clients, the control
-  showed no stale reads (#link(<sec-exp4>)[Experiment 4]).
-- *Experiment 5.* A first sweep with 300 channels and one client machine was limited by the
-  client machine, not the cluster, for 2 and 3 groups. The final sweep uses 3,000 channels and
-  at most 32 clients per client machine, on up to 4 client machines. The steps double (1 to 128
-  clients), and we did not add steps between them.
-- *Experiment 6.* Instead of a full sweep with batching off and on, we measure 3 load points: 1,
-  8 and 32 clients.
-- *Protocol.* A new status, `HISTORY_TOO_LARGE`, covers a history that does not fit in one
-  frame. The dedup table keeps the last sequence number, not the reply.
+- *Unavailability window.* We measure the longest gap between successful writes around the fault,
+  as the crash time is unknown (the kill runs over ssh). It also suits partitions.
+- *New timers.* The client's 500~ms wait and the server's 900~ms limit.
+- *Replica check.* We compare checksums of the logs, not the stores.
+- *Load.* Experiments 1--4 use the same load (10 clients, at most 20 operations a second each).
+  Each experiment uses its own number of channels instead of 1,000.
+- *Experiment 4.* 2 of the 10 clients only read.
+- *Experiment 5.* Up to 4 client machines instead of 2.
+- *Experiment 6.* 3 client counts instead of a full sweep.
 
 = Evaluation <sec-eval>
 
@@ -565,23 +354,16 @@ and a third we could not explain (#link(<sec-exp5>)[Experiment 5]):
 
 == Setup
 
-- *Machines.* Khoury Linux machines, one server on each, with its data on the local disk.
-  Experiments 1--4 and 6 use one group (linux-071--073). Experiment 5 uses up to 9 server
-  machines and 4 client machines.
-- *Runs.* Each variant runs 5 times, from fresh data or from a backup of pre-filled data. We
-  report the median, with the minimum and maximum.
-- *One clock.* In Experiments 1--4, the clients and the driver run on one machine, so all times
-  in a run come from one clock.
-- *Metrics.* Throughput counts the operations completed from 2~s after the start. The
-  unavailability window is the largest gap between two successful `Append`s that overlaps the
-  fault (error about 10~ms). Restart time comes from the server's own log lines.
-- *Correctness.* The checker checks the final read of every channel (Experiments 1--3) or every
-  read (Experiment 4). Every run must end with identical `raft.log` files on all replicas.
+Each server runs on its own Khoury machine. Each run starts from the same pre-filled data. Each
+variant runs 5 times, and we report medians. The update-heavy mix is half `Get`s and half
+`Append`s; the read-mostly mix is 95% `Get`s. Clients choose channels uniformly. Throughput leaves
+out the first 2~s. In a control run, we turn off one mechanism to show that the checker catches
+the failure that the mechanism prevents.
 
-== Experiment 1: Replication and failover <sec-exp1>
+== Experiment 1: Failover <sec-exp1>
 
-One group, 10 clients, 10 channels, 30~s. At 10~s, the driver kills the leader, kills a
-follower, or partitions the leader from both followers for 10~s.
+One group, update-heavy mix, 10 clients, 30~s. At 10~s, the driver kills the leader or a follower, or cuts the leader off for 10~s. The window is
+the longest gap in successful writes around the fault.
 
 #figure(
   image("figures/exp1-timeline.svg", width: 100%),
@@ -603,86 +385,57 @@ follower, or partitions the leader from both followers for 10~s.
   caption: [Experiment 1, medians over 5 runs.],
 ) <tab-exp1>
 
-- *Met.* Every leader-fault window is under the 2~s limit, the partitioned leader acknowledged
-  no write, and no run lost a message. All replicas ended identical.
-- A follower crash leaves no gap: its "window" is the normal gap between writes.
-- *The client's timers, not Raft, set most of each window.* After a leader crash, the election
-  ends 0.26--0.50~s later. The window is a constant 0.55~s: the clients try the other two
-  servers, get `NOT_LEADER` with no hint, and wait their 500~ms before they try again. After a
-  partition, the old leader accepts each request but cannot commit it, so each client waits its
-  full 1~s attempt timeout (window 0.95~s).
+- Every window after a leader fault is under the 2~s target, and no acknowledged message was
+  lost. A follower crash causes no gap.
+- The client timers set the windows, not the election (250--500~ms). After a crash, a follower
+  still names the dead leader, and the client waits 500~ms before it tries that server again
+  (0.55~s). After a partition, the client waits for the old leader's 900~ms limit (0.95~s).
 
 == Experiment 2: Crash recovery <sec-exp2>
 
-One group, 10 clients, 100 channels, 45~s, with logs of about 10#super[3], 10#super[4] and
-10#super[5] entries. At 5~s the driver kills a follower and restarts it at 10~s. At 25~s it kills
-all 3 servers and restarts them at 30~s.
+One group, update-heavy mix, 10 clients, 45~s, with logs of 10#super[3] to 10#super[5] entries.
+The driver kills a follower for 5~s, then all 3 servers for 5~s.
 
-#figure(
-  image("figures/exp2-restart.svg", width: 58%),
-  caption: [Follower restart time, split into reading the log and catching up (medians).],
-) <fig-exp2>
-
-- *Met.* The restarted follower caught up in every run, all replicas ended identical, and after
-  the whole-group crash no acknowledged message was lost.
-- *Reading the log grows linearly,* about 0.8~#sym.mu\s per entry: 1, 9 and 77~ms. A log of
-  10#super[6] entries would take about 0.8~s.
-- *Catching up does not grow with the log.* It depends on the entries the follower missed (about
-  450 in 5~s), at one entry per `AppendEntries` without batching. So at our sizes, the catch-up
-  is most of the restart time.
-- After the whole-group crash, writes resume about 6~s after the kill: 5~s down, and about 1~s
-  for the driver to restart the servers one at a time over ssh.
+- The follower caught up in every run, and the replicas ended identical. Nothing was lost in the
+  whole-group crash, which stopped writes for about 6~s.
+- Reading the log at restart takes about 0.8~#sym.mu\s per entry (77~ms for 10#super[5] entries,
+  with a warm page cache). Catching up takes about 230~ms at every log size: it depends on the
+  about 450 missed entries, not on the log size.
 
 == Experiment 3: Exactly-once writes <sec-exp3>
 
-One group, 10 clients, 10 channels, 60~s, 20% of client replies dropped, and a leader crash
-every 10~s, restarted 5~s later.
+One group, update-heavy mix, 10 clients, 60~s. The servers drop 20% of client replies, and the
+driver kills the leader every 10~s.
 
-- *Met.* With dedup, the checker found no message twice in any run, although about 139
-  `Append`s per run were retried.
-- *Control met.* Without dedup, almost every retried `Append` became a duplicate (139 messages,
-  168 extra copies per run), in every run.
-- The real load is about 20~ops/s, not 200: each lost reply costs its client the 1~s attempt
-  timeout. For the same reason, p99 latency is 4.1--4.7~s.
+- With dedup, no message was stored twice, although the clients retried about 139 writes per run.
+  Without dedup, there were 168 extra copies per run.
+- Each lost reply costs its client at least the 1~s timeout, so throughput is about 20~ops/s and
+  p99 latency is 4.1--4.7~s.
 
-#figure(
-  image("figures/exp3-dedup.svg", width: 58%),
-  caption: [Retries and duplicates per run, with dedup on and off (medians, with min and max).],
-) <fig-exp3>
+== Experiment 4: Linearizable reads <sec-exp4>
 
-== Experiment 4: Linearizable operations <sec-exp4>
-
-One group, 10 clients on 3 channels, each at most 20 operations a second, 60~s: 8 update-heavy
-clients and 2 clients that only read. A leader crash at 10, 30 and 50~s, and a 5~s leader
-partition at 20 and 40~s. Each crashed server restarts 5~s later. Every `Get` is checked.
+One group, 10 clients on 3 channels, 60~s. The driver kills the leader 3 times and cuts it off
+twice. The checker checks every `Get`. 2 of the 10 clients only read: a client that also writes
+moves to the new leader once a write times out, so only a read-only client keeps reading from the
+cut-off leader.
 
 #figure(
   image("figures/exp4-reads.svg", width: 100%),
-  caption: [Checker violations per run, and `Get` latency, with and without the read's
-    heartbeat round (medians).],
+  caption: [Checker violations per run and `Get` latency (medians), with and without the read round.],
 ) <fig-exp4>
 
-- *Met.* 0 violations of all six checks in every run, over about 6,800 checked reads per run.
-- *Control met.* Without the heartbeat round, every run has about 325 stale reads (check 2) and
-  about 320 reads that return less than an earlier read (check 3). They all come from the 2
-  partitions: a partitioned old leader keeps answering its readers.
-- *Cost.* The heartbeat round adds about 0.5~ms to a `Get` at p50 (1.14 against 0.64~ms).
-- *Why readers.* With only update-heavy clients, the control showed no stale reads. Each client
-  sends an `Append` soon after a partition starts; it times out on the old leader, so the client
-  moves to the new leader before any write is acknowledged there. A reader never sends an
-  `Append`, so it stays on the old leader. Readers are like chat users who read a channel and do
-  not post.
+- 0 violations in about 6,800 checked reads per run. Without the read round, there were about 325
+  stale reads (rule 2) and 320 backward reads (rule 3) per run, all from the cut-off leader.
+- With the read round, the p50 `Get` latency is about 0.5~ms higher (1.14 against 0.64~ms).
 
 == Experiment 5: Sharding <sec-exp5>
 
-1, 2 and 3 groups, read-mostly mix (95% `Get`s), 3,000 channels with 100 messages each, no
-faults. Closed-loop clients with no rate limit, at 1, 2, 4, ..., 128 clients, 20~s per step. The
-peak is the first step that the next step beats by less than 5%.
+1, 2 and 3 groups, read-mostly mix, 3,000 channels, no faults. The client count doubles from 1 to
+128, 20~s per step. The peak is the first step after which throughput rises by less than 5%.
 
 #figure(
   image("figures/exp5-sharding.svg", width: 100%),
-  caption: [Throughput against clients (medians, with min and max), and the peak speedup
-    against the number of groups.],
+  caption: [Throughput against clients (medians, with min and max), and peak speedup against groups.],
 ) <fig-exp5>
 
 #figure(
@@ -694,31 +447,25 @@ peak is the first step that the next step beats by less than 5%.
     midrule,
     [1], [21,655~ops/s], [32], [1.34 / 3.00~ms], [1.00#sym.times], [1.00#sym.times],
     [2], [35,207~ops/s], [64], [1.49 / 4.83~ms], [1.63#sym.times], [2.00#sym.times],
-    [3], [50,215~ops/s], [64], [1.06 / 3.44~ms], [2.32#sym.times], [2.92#sym.times],
+    [3], [50,215~ops/s], [64], [1.06 / 3.44~ms], [2.32#sym.times], [2.96#sym.times],
     rule,
   ),
   caption: [Experiment 5, the peak of each group count.],
 ) <tab-exp5>
 
-- *Partly met.* Every reply came from the key's group: 0 failed operations in all 120 runs.
-  Throughput grows with the groups, but 3 groups reach 2.32#sym.times, under the 2.5#sym.times
-  target.
-- *The key split* limits the speedup. The 3,000 keys split 1,027 / 980 / 993 over 3 groups, so
-  the busiest group has 34.2% of the keys, and the speedup is at most 2.92#sym.times.
-- *Each group does less when it shares the clients.* At its best step, each of 2 or 3 groups
-  does 16,500--17,500~ops/s, about 80% of one group alone. The groups agree within 5% and the
-  client machines within 1%, so no machine is slow. We did not find the cause.
-- *The 3-group peak lies between two steps.* One group peaks at 32 clients, so 3 groups need
-  about 96. At 64 clients each group has about 21; at 128, about 43, past the peak of one group.
-- *Throughput falls after the peak.* For one group, from 21,655 to 13,791~ops/s at 128 clients.
-  The leader wakes every waiting request thread after each applied entry, and almost all go back
-  to sleep. Waking only the threads whose entry is applied would fix this.
-- The client machines were not the limit: at most 43% CPU.
+- No operation failed in 120 runs. 3 groups reach 2.32#sym.times, under the 2.5#sym.times target.
+- At the peak, each of 2 or 3 groups handles only 77--81% of what one group handles alone. The
+  key spread matters less: 1,015, 990 and 995 of the 3,000 keys hash to the 3 groups, so the
+  speedup is at most 2.96#sym.times.
+- Past the peak, throughput falls (one group: 21,655~ops/s at 32 clients, 13,791 at 128). `Append`
+  p50 rises from 2.3 to 104~ms while `Get` p50 stays under 4~ms. We suspect that the server wakes
+  every waiting thread after each applied write, so about 70 waiting threads compete for the one
+  mutex. We did not test this.
 
 == Experiment 6: Batching <sec-exp6>
 
-One group, update-heavy mix, 3,000 channels with 100 messages each, no rate limit, 20~s, at 1, 8
-and 32 clients, with batching off and on.
+One group, update-heavy mix, 3,000 channels, 20~s, at 1, 8 and 32 clients, with batching off and
+on.
 
 #figure(
   image("figures/exp6-batching.svg", width: 100%),
@@ -726,62 +473,43 @@ and 32 clients, with batching off and on.
     on.],
 ) <fig-exp6>
 
-- *Met.* At 32 clients, batching gives 3.77#sym.times the throughput (3,139 to 11,847~ops/s),
-  and the slowest run with batching beats the fastest run without it by 3.5#sym.times. `Append`
-  p50 falls from 18.9 to 2.9~ms.
-- *No cost at low load.* At 1 client, the throughput (0.98#sym.times) and the `Append` p50 (0.83
-  and 0.85~ms) are the same within the spread: one client has only one entry in flight, so there
-  is nothing to batch.
-- *Without batching, more clients only make the queue longer.* The leader commits about
-  1,600--1,900 `Append`s a second, one `fsync` and one `AppendEntries` each, so throughput falls
-  from 8 to 32 clients.
-- *Linearizability holds with batching.* We ran Experiment 4 (safe reads) again with batching
-  on, 5 times. @tab-exp6 compares it with Experiment 4.
-
-#figure(
-  table(
-    columns: (auto, auto, auto, auto, auto),
-    align: (left, right, right, right, right),
-    rule,
-    table.header[Experiment 4][Reads checked][Violations][`Get` p50 / p99][`Append` p50 / p99],
-    midrule,
-    [Batching off], [6,776--6,892], [0], [1.14 / 3.30~ms], [1.39 / 3.89~ms],
-    [Batching on], [6,806--6,877], [0], [1.41 / 3.25~ms], [1.43 / 2.87~ms],
-    rule,
-  ),
-  caption: [Experiment 4 with batching off and on, 5 runs each.],
-) <tab-exp6>
+- At 32 clients, throughput with batching is 3.77#sym.times higher (3,139 to 11,847~ops/s), and
+  `Append` p50 falls from 18.9 to 2.9~ms. At 1 client, both settings perform the same.
+- Without batching, throughput stays near 1,600--1,900 `Append`s a second, one `fsync` each.
+- In a rerun of Experiment 4 with batching on, all 5 runs had 0 violations.
 
 = How to run <sec-run>
 
-The `README.md` has every step. In short, log in to a Khoury Linux machine and go to the project
-folder, which must be in your home folder: all Khoury machines share it.
+`README.md` gives every step. Log in to a Khoury Linux machine and go to the project folder, which
+must be in your home folder (all Khoury machines share it).
 
 + *Set up* passwordless ssh between the Khoury machines (one time). The machines already have
   g++ 8.5, make and Python 3.6.
 + *Build* with `make`. It makes `build/bin/server`, `chat`, `workload` and `fault`.
-+ *Run a cluster on one machine.* `clusters/local-6.txt` has 2 groups of 3 servers. Kill and
-  restart a server while a `loop` runs to see failover. Always stop the servers at the end.
++ *Run a cluster on one machine.* `clusters/local-6.txt` has 2 groups of 3 servers. To see
+  failover, run `scripts/cluster.sh kill` and `restart` on a server while `chat ... loop` runs.
   ```
   scripts/cluster.sh start clusters/local-6.txt
   S=$(scripts/cluster.sh args clusters/local-6.txt)
   build/bin/chat $S post general alice "hello"
   build/bin/chat $S load general
-  build/bin/chat $S loop general alice 100       # one post every 200 ms
-  scripts/cluster.sh kill clusters/local-6.txt 0
-  scripts/cluster.sh restart clusters/local-6.txt 0
-  scripts/cluster.sh stop clusters/local-6.txt
+  scripts/cluster.sh stop clusters/local-6.txt     # always stop the servers
   ```
-+ *Rerun the experiments.* `experiments/hosts.conf` names 9 server machines and 3 client
-  machines. Run the script on a machine that is not in that file.
++ *Rerun the experiments.* `experiments/hosts.conf` names 9 server machines and 3 more client
+  machines. Run the script on a machine that is not in that file; it also runs clients.
   ```
-  ./run-experiments.sh all              # quick mode: each variant once, about 30 min
-  ./run-experiments.sh exp1 exp3        # some experiments
-  ./run-experiments.sh --full all       # 5 runs of each, as in this report, about 3 h
+  ./run-experiments.sh all              # each variant once, about 30 min
+  ./run-experiments.sh --full all       # 5 runs each, as in this report, about 3 h
   ```
-  The script checks the machines, builds, runs each experiment, checks its history and writes
-  the results to `reruns/`: `summary.txt` (text) and `report.pdf` (graphs) for each experiment,
-  and one line per experiment in `reruns/summary.txt`. Our own results are in `experiments/`.
+  The script checks the machines, builds, runs each experiment and writes `summary.txt` and
+  `report.pdf` for each one to `reruns/`. Our own results are in `experiments/`.
+
+= Individual contributions <sec-contrib>
+
+#todo[Write who did what.]
+
+- *Bhoomika Gupta:* ...
+- *Rishiraj Dhar:* ...
 
 #heading(numbering: none)[References]
 
