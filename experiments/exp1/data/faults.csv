@@ -1,5 +1,0 @@
-variant,action,begin_s,end_s
-follower-crash,kill,10.019,10.338
-leader-crash,kill,10.014,10.342
-partition,partition,10.022,10.027
-partition,heal,20.003,20.003

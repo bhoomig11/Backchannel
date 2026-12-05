@@ -5,10 +5,14 @@ build/
 logs/
 CLAUDE.md
 results/
-!experiments/*/report.pdf
-experiments/*/runs/
 reruns/
 .venv/
 __pycache__/
 .vscode/
 plan-report.typ
+# Final report source and our experiment results: kept locally, not submitted
+final-report.typ
+refs.bib
+figures/
+experiments/*
+!experiments/hosts.conf

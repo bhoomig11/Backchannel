@@ -1,6 +1,0 @@
-variant,run,status,identical_logs,ops_per_s,append_p50_ms,append_p99_ms,get_p50_ms,get_p99_ms,appends_unknown,violations,lost,duplicated,extra_copies,check_1,check_2,check_3,check_4,check_5,check_6,stale_reads
-safe,1,ok,True,190.405,1.414,2.865,1.334,3.285,0,0,0,0,0,0,0,0,0,0,0,0
-safe,2,ok,True,190.406,1.712,3.392,1.714,3.486,0,0,0,0,0,0,0,0,0,0,0,0
-safe,3,ok,True,190.406,1.425,3.15,1.409,3.245,0,0,0,0,0,0,0,0,0,0,0,0
-safe,4,ok,True,190.404,1.266,2.637,1.174,2.828,0,0,0,0,0,0,0,0,0,0,0,0
-safe,5,ok,True,190.394,1.452,2.846,1.44,3.022,0,0,0,0,0,0,0,0,0,0,0,0

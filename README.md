@@ -39,17 +39,8 @@ Tech stack:
 | `scripts/report.py` | Writes `summary.txt` and `report.pdf` of an experiment from its CSV files |
 | `run-experiments.sh` | One command that checks, builds, runs, analyzes and reports the experiments |
 | `requirements.txt` | Python packages for the graphs (matplotlib, installed by `run-experiments.sh`) |
-| `experiments/` | Our results: one folder per experiment, and `hosts.conf` (the machines for a rerun) |
+| `experiments/hosts.conf` | The machines for a rerun of the experiments |
 | `clusters/` | Example cluster files, for one machine (`local-*.txt`) and for Khoury (`khoury-*.txt`) |
-| `final-report.typ`, `figures/`, `refs.bib` | Source of the final report (Typst), its graphs and its references |
-
-Each experiment folder, for example `experiments/exp1/`, has:
-
-| File | Content |
-|---|---|
-| `summary.txt` | The goal, the setup, the main numbers, the plan's success criterion and the result: `MET` or `NOT MET` |
-| `report.pdf` | The same, with a graph and a caption for each result |
-| `data/` | The numbers, in CSV files: one row per run (`runs.csv`) and one row per variant (`summary.csv`) |
 
 ## 3. Install and compile on the Khoury Linux cluster
 
@@ -176,10 +167,10 @@ Press Ctrl-C to stop. The script then stops all servers.
 
 ### 5.3 Read the results
 
-The results go to `reruns/`, with the same layout as `experiments/`. A rerun never changes `experiments/`, which holds the data of our report.
+The results go to `reruns/`, one folder per experiment.
 
 - `reruns/summary.txt`: one line per experiment.
-- `reruns/exp1/summary.txt`: the result of Experiment 1, as text. Read it with `cat` or `less`.
+- `reruns/exp1/summary.txt`: the result of Experiment 1, as text: the goal, the setup, the main numbers, the plan's success criterion and `MET` or `NOT MET`. Read it with `cat` or `less`.
 - `reruns/exp1/report.pdf`: the same, with graphs. The Khoury machines have no PDF viewer, so copy the reports to your own computer:
   ```
   scp -r <user>@login.khoury.northeastern.edu:<project folder>/reruns .
@@ -187,7 +178,7 @@ The results go to `reruns/`, with the same layout as `experiments/`. A rerun nev
 - `reruns/exp1/data/`: the numbers, in CSV files.
 - `reruns/exp1/runs/<variant>/run-<n>/`: the files of each run: the client operation log, the fault times (`events.log`), the server logs, and `driver.log`, every command that the driver ran.
 
-Quick-mode numbers come from one run, so they vary more than the numbers in the final report. Compare them with `experiments/<exp>/summary.txt`.
+Quick-mode numbers come from one run, so they vary more than the numbers in the final report.
 
 Our results, from full mode:
 
