@@ -95,17 +95,26 @@ A cluster file lists one server on each line, as `id:group:host:port`. `clusters
    ```
 4. See failover. Start a loop of posts in a second terminal, then crash a server and restart it:
    ```
+   # in a second terminal, in the project folder
+   S=$(scripts/cluster.sh args clusters/local-6.txt)
    build/bin/chat $S loop general alice 100                 # one post every 200 ms
+
+   # in the first terminal
    scripts/cluster.sh kill clusters/local-6.txt 0            # kill -9 server 0
    scripts/cluster.sh restart clusters/local-6.txt 0         # restart it from its log
    ```
-   The loop continues. If server 0 was the leader, a few posts take longer while the group elects a new leader.
-5. Stop all servers. Always do this: the servers continue to run after you close the terminal.
+   The loop continues. If server 0 was the leader, a few posts take longer while the group elects a new leader. The loop stops after 100 posts, about 20 s.
+5. Look at the servers:
+   ```
+   scripts/cluster.sh status clusters/local-6.txt           # up or down, for each server
+   scripts/cluster.sh log clusters/local-6.txt 0            # print the log of server 0
+   ```
+6. Stop all servers. Always do this: the servers continue to run after you close the terminal.
    ```
    scripts/cluster.sh stop clusters/local-6.txt
    ```
 
-Other commands: `scripts/cluster.sh status <file>` shows each server, and `scripts/cluster.sh log <file> <id>` prints a server's log. The logs are in `logs/server-<id>.log`. Each server keeps its data in `/tmp/$USER/backchannel/server-<id>/`, on the local disk of its machine.
+The logs are in `logs/server-<id>.log`. Each server keeps its data in `/tmp/$USER/backchannel/server-<id>/`, on the local disk of its machine. `stop` deletes the data, but keeps the logs.
 
 ### 4.2 On several Khoury machines
 
