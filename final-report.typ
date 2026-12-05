@@ -17,9 +17,12 @@
 #let server-fill = group-fill
 #let server-ink = group-ink
 // Circled step number; its box is cap-height tall so it never changes line spacing.
-#let step(n) = box(width: 1.2em, height: 0.7em, place(center + horizon,
-  circle(radius: 0.58em, inset: 0pt, stroke: 0.5pt + black,
-    align(center + horizon, text(0.8em, str(n))))))
+#let step(n) = box(width: 1.2em, height: 0.7em, place(center + horizon, circle(
+  radius: 0.58em,
+  inset: 0pt,
+  stroke: 0.5pt + black,
+  align(center + horizon, text(0.8em, str(n))),
+)))
 // Marks a part of the draft that is still to be written or checked.
 #let todo(body) = text(fill: rgb("#b03030"))[*TODO:* #body]
 
@@ -96,13 +99,18 @@ servers, the followers. Servers reject keys of other groups. Every process reads
     let mid = 0.75pt
     let heavy = 1pt
     let label(pos, anchor, body, size: ffs) = content(pos, anchor: anchor, text(size, body))
-    let arrow(..pts, paint: accent, dash: none, w: mid) = line(..pts,
-      mark: (end: ">", fill: paint, scale: 0.8), stroke: (paint: paint, thickness: w, dash: dash))
+    let arrow(..pts, paint: accent, dash: none, w: mid) = line(
+      ..pts,
+      mark: (end: ">", fill: paint, scale: 0.8),
+      stroke: (paint: paint, thickness: w, dash: dash),
+    )
     // A module: a white box with its name and its source files.
     let module(a, b, name, file, ink: accent) = {
       rect(a, b, stroke: thin + ink, fill: white)
-      content(((a.at(0) + b.at(0)) / 2, (a.at(1) + b.at(1)) / 2), align(center,
-        text(fs, name) + linebreak() + text(ffs, raw(file))))
+      content(((a.at(0) + b.at(0)) / 2, (a.at(1) + b.at(1)) / 2), align(
+        center,
+        text(fs, name) + linebreak() + text(ffs, raw(file)),
+      ))
     }
 
     // Shard group g, with a copy behind it for the other groups.
@@ -118,12 +126,15 @@ servers, the followers. Servers reject keys of other groups. Every process reads
     module((102, -15), (124, -31), [Faults], "fault_injector")
     module((55, -36), (98, -46), [Request rules], "handler")
     rect((55, -51), (124, -66), stroke: thin + accent, fill: white)
-    content((89.5, -58.5), align(center, text(fs)[Raft: election, replication, commit] +
-      linebreak() + text(ffs)[ticker, peer, applier and flusher threads #h(1mm) #raw("raft")]))
+    content((89.5, -58.5), align(
+      center,
+      text(fs)[Raft: election, replication, commit]
+        + linebreak()
+        + text(ffs)[ticker, peer, applier and flusher threads #h(1mm) #raw("raft")],
+    ))
     module((55, -71), (98, -83), [State machine: store, dedup], "state_machine, store")
     module((102, -71), (124, -83), [Raft log], "raft_log")
-    rect((102, -88), (124, -96), stroke: (paint: accent, thickness: thin, dash: "dashed"),
-      fill: white)
+    rect((102, -88), (124, -96), stroke: (paint: accent, thickness: thin, dash: "dashed"), fill: white)
     content((113, -92), text(ffs)[local disk])
 
     arrow((76.5, -31), (76.5, -36))
@@ -138,8 +149,7 @@ servers, the followers. Servers reject keys of other groups. Every process reads
     // The followers.
     for y in (-38, -66) {
       rect((134, y), (160, y - 14), stroke: thin + accent, fill: white)
-      content((147, y - 7), align(center, text(fs)[Follower] + linebreak() +
-        text(ffs)[same modules]))
+      content((147, y - 7), align(center, text(fs)[Follower] + linebreak() + text(ffs)[same modules]))
       arrow((124, -58.5), (134, y - 7))
     }
     label((147, -59), "center", [Raft RPCs])
@@ -148,9 +158,14 @@ servers, the followers. Servers reject keys of other groups. Every process reads
     label((0, -9), "base-west", [Chat server], size: fs)
     rect((0, -11), (33, -47), stroke: thin + server-ink, fill: server-fill)
     rect((3, -14), (30, -44), stroke: thin + accent, fill: white)
-    content((16.5, -29), align(center, text(fs)[Client library] + linebreak() +
-      text(ffs, raw("src/client/")) + v(1.5mm) +
-      text(ffs)[key hash \ leader cache \ retries \ sequence numbers]))
+    content((16.5, -29), align(
+      center,
+      text(fs)[Client library]
+        + linebreak()
+        + text(ffs, raw("src/client/"))
+        + v(1.5mm)
+        + text(ffs)[key hash \ leader cache \ retries \ sequence numbers],
+    ))
     module((0, -60), (33, -70), [Fault tool], "src/tools/fault", ink: server-ink)
 
     arrow((30, -17), (55, -17), w: heavy)
@@ -192,23 +207,36 @@ and read paths.
     let fs = 8.5pt
     let ffs = 7pt
     let xs = (1.4, 5.6, 10.4, 15.0)
-    let heads = (([Client], "src/client/"), ([Connection thread], "server, handler"),
-      ([Leader Raft], "raft, raft_log"), ([Followers (#sym.times;2)], "raft, raft_log"))
+    let heads = (
+      ([Client], "src/client/"),
+      ([Connection thread], "server, handler"),
+      ([Leader Raft], "raft, raft_log"),
+      ([Followers (#sym.times;2)], "raft, raft_log"),
+    )
     let bottom = -11.3
     for i in range(4) {
       rect((xs.at(i) - 1.35, 0.9), (xs.at(i) + 1.35, 0), stroke: 0.5pt + accent, fill: white)
-      content((xs.at(i), 0.45), align(center, text(fs, heads.at(i).at(0)) + linebreak() +
-        text(ffs, raw(heads.at(i).at(1)))))
-      line((xs.at(i), 0), (xs.at(i), bottom), stroke: (paint: group-ink, thickness: 0.5pt,
-        dash: "dashed"))
+      content((xs.at(i), 0.45), align(
+        center,
+        text(fs, heads.at(i).at(0)) + linebreak() + text(ffs, raw(heads.at(i).at(1))),
+      ))
+      line((xs.at(i), 0), (xs.at(i), bottom), stroke: (paint: group-ink, thickness: 0.5pt, dash: "dashed"))
     }
     let msg(y, a, b, body, dash: none) = {
-      line((xs.at(a), y), (xs.at(b), y), mark: (end: ">", fill: accent, scale: 0.7),
-        stroke: (paint: accent, thickness: 0.75pt, dash: dash))
+      line(
+        (xs.at(a), y),
+        (xs.at(b), y),
+        mark: (end: ">", fill: accent, scale: 0.7),
+        stroke: (paint: accent, thickness: 0.75pt, dash: dash),
+      )
       content(((xs.at(a) + xs.at(b)) / 2, y + 0.22), text(ffs, body))
     }
-    let note(y, i, body) = content((xs.at(i), y), box(fill: group-fill, stroke: 0.5pt + group-ink,
-      inset: (x: 3pt, y: 2.5pt), text(ffs, body)))
+    let note(y, i, body) = content((xs.at(i), y), box(
+      fill: group-fill,
+      stroke: 0.5pt + group-ink,
+      inset: (x: 3pt, y: 2.5pt),
+      text(ffs, body),
+    ))
     let section(y, body) = content((-0.2, y), anchor: "west", text(fs, weight: "bold", body))
 
     section(-0.55, [Write])
@@ -312,18 +340,35 @@ control run showed the failure that it targets. We also ran every experiment onc
     rule,
     table.header[Goal][Target][Result][Met],
     midrule,
-    [Failover], [Writes resume within 2~s of a leader crash; no acknowledged message lost],
-      [0.55~s after a crash, 0.95~s after a partition; none lost], [Yes],
-    [Crash recovery], [A restarted follower catches up; none lost in a whole-group crash], [Caught up in every run; none lost], [Yes],
-    [Exactly-once writes], [No duplicates under 20% reply loss], [0 duplicates; 168 extra copies
-      per run without dedup], [Yes],
-    [Linearizable reads], [No checker violation], [0 in about 6,800 checked reads per run; about
-      325 stale reads per run without the read round], [Yes],
-    [Sharding], [3 groups: at least 2.5#sym.times one group], [2.32#sym.times],
-      [Partly],
-    [Batching (stretch)], [More throughput, no violations], [3.77#sym.times at 32 clients; 0
-      violations], [Yes],
-    rule,
+    [Failover],
+    [Writes resume within 2~s of a leader crash; no acknowledged message lost],
+    [0.55~s after a crash, 0.95~s after a partition; none lost],
+
+    [Yes],
+    [Crash recovery],
+    [A restarted follower catches up; none lost in a whole-group crash],
+    [Caught up in every run; none lost],
+
+    [Yes],
+    [Exactly-once writes],
+    [No duplicates under 20% reply loss],
+    [0 duplicates; 168 extra copies
+      per run without dedup],
+
+    [Yes],
+    [Linearizable reads],
+    [No checker violation],
+    [0 in about 6,800 checked reads per run; about
+      325 stale reads per run without the read round],
+
+    [Yes], [Sharding], [3 groups: at least 2.5#sym.times one group], [2.32#sym.times],
+    [Partly],
+    [Batching (stretch)],
+    [More throughput, no violations],
+    [3.77#sym.times at 32 clients; 0
+      violations],
+
+    [Yes], rule,
   ),
   caption: [Goals, targets and results.],
 ) <tab-achieve>
@@ -375,11 +420,10 @@ the longest gap in successful writes around the fault.
     align: (left, right, right, right, right),
     rule,
     table.header[Variant][Window][Leader changes][Throughput][`Append` p50 / p99],
-    midrule,
-    [Leader crash], [0.552~s], [1], [197.4~ops/s], [1.48 / 5.13~ms],
-    [Follower crash], [0.050~s], [0], [200.3~ops/s], [2.50 / 5.04~ms],
-    [Leader partition], [0.950~s], [1], [194.5~ops/s], [1.76 / 4.53~ms],
-    rule,
+    midrule, [Leader crash], [0.552~s], [1], [197.4~ops/s],
+    [1.48 / 5.13~ms], [Follower crash], [0.050~s], [0], [200.3~ops/s],
+    [2.50 / 5.04~ms], [Leader partition], [0.950~s], [1], [194.5~ops/s],
+    [1.76 / 4.53~ms], rule,
   ),
   caption: [Experiment 1, medians over 5 runs.],
 ) <tab-exp1>
@@ -443,11 +487,10 @@ cut-off leader.
     align: (left, right, right, right, right, right),
     rule,
     table.header[Groups][Peak][Clients][`Get` p50 / p99][Speedup][Key split limit],
-    midrule,
-    [1], [21,655~ops/s], [32], [1.34 / 3.00~ms], [1.00#sym.times], [1.00#sym.times],
-    [2], [35,207~ops/s], [64], [1.49 / 4.83~ms], [1.63#sym.times], [2.00#sym.times],
-    [3], [50,215~ops/s], [64], [1.06 / 3.44~ms], [2.32#sym.times], [2.96#sym.times],
-    rule,
+    midrule, [1], [21,655~ops/s], [32], [1.34 / 3.00~ms], [1.00#sym.times],
+    [1.00#sym.times], [2], [35,207~ops/s], [64], [1.49 / 4.83~ms], [1.63#sym.times],
+    [2.00#sym.times], [3], [50,215~ops/s], [64], [1.06 / 3.44~ms], [2.32#sym.times],
+    [2.96#sym.times], rule,
   ),
   caption: [Experiment 5, the peak of each group count.],
 ) <tab-exp5>
@@ -505,10 +548,14 @@ must be in your home folder (all Khoury machines share it).
 
 = Individual contributions <sec-contrib>
 
-#todo[Write who did what.]
+We built the system together by pair programming, since Raft, exactly-once
+writes and linearizable reads depend on each other too closely to build
+separately. Both of us worked on every part, and one of us drove each of these:
 
-- *Bhoomika Gupta:* ...
-- *Rishiraj Dhar:* ...
+- *Bhoomika Gupta:* the client library, Raft election, log replication,
+  the persistent log, batching, and the experiment driver and runs.
+- *Rishiraj Dhar:* the socket layer, the message codec, the server and KV
+  store, exactly-once writes, and shard groups.
 
 #heading(numbering: none)[References]
 
