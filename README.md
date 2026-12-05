@@ -20,6 +20,11 @@ The system gives these guarantees:
 - **Sharding.** Throughput increases with the number of groups.
 - **Batching (optional).** With `--batch`, the leader sends many log entries in one message and writes them with one `fsync`.
 
+Tech stack:
+
+- **System:** C++17, built with `make` and g++. The servers, client library and tools use only the C++ standard library and POSIX sockets.
+- **Test tools:** Python 3.6 and bash, outside the system. The experiment driver, history checker and analysis use only the Python standard library. We used matplotlib for visualization (the graphs in `report.pdf`).
+
 ## 2. File structure
 
 | Path | Content |

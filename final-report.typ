@@ -69,7 +69,7 @@
 = Overview
 
 Backchannel is a sharded key-value store for a chat app: each channel's history is one key, and
-each group of 3 servers replicates its keys with Raft @raft. We wrote it in C++17 and tested it on the Khoury Linux cluster, with up to 9 servers in 3 groups.
+each group of 3 servers replicates its keys with Raft @raft. We wrote it in C++17, using only the standard library and POSIX sockets, and tested it on the Khoury Linux cluster, with up to 9 servers in 3 groups. The test tools (experiment driver, history checker and analysis) are Python 3.6 and bash scripts outside the system, and we used matplotlib for visualization.
 
 = Goals <sec-goals>
 
