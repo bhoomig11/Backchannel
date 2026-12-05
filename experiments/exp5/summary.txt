@@ -22,7 +22,7 @@ Groups  Clients  Peak ops/s  Get p50 / p99 ms  Speedup  Key split limit  Client 
 ------  -------  ----------  ----------------  -------  ---------------  ----------
 1       32       21,655      1.34 / 3.00       1.00x    1.00x            27%
 2       64       35,207      1.49 / 4.83       1.63x    2.00x            24%
-3       64       50,215      1.06 / 3.44       2.32x    2.92x            34%
+3       64       50,215      1.06 / 3.44       2.32x    2.96x            34%
 
 Failed operations in the worst run: 0. A reply from the wrong group counts as failed.
 Key split limit: the best speedup that the split of the 3,000 keys over the groups

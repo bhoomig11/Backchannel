@@ -210,7 +210,9 @@ def group_for_key(key, groups):
 
 def split_limit(groups):
     """The best speedup the key split allows: all keys over the keys of the busiest group."""
-    counts = collections.Counter(group_for_key(str(k), groups) for k in range(SWEEP_CHANNELS))
+    # The client library stores channel N under the key channel/N/msgs.
+    counts = collections.Counter(group_for_key('channel/%d/msgs' % k, groups)
+                                 for k in range(SWEEP_CHANNELS))
     return SWEEP_CHANNELS / max(counts.values())
 
 

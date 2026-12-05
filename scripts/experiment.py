@@ -304,7 +304,7 @@ EXPERIMENTS = {
 # Experiment 5: a sweep of the client count, with no faults and no rate limit. Each step
 # restores the backup, so every step starts with histories of the same length. With 3000
 # channels a history grows by about 20% in a run at the highest load, and the busiest of
-# 3 groups gets 34.2% of the keys.
+# 3 groups gets 33.8% of the keys.
 SWEEP_CLIENTS = [1, 2, 4, 8, 16, 32, 64, 128]
 SWEEP_CHANNELS = 3000
 SWEEP_DURATION = 20
