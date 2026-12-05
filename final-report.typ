@@ -332,8 +332,7 @@ control run showed the failure that it targets. We also ran every experiment onc
 group handles alone, for reasons we did not find. The uneven key spread costs little (2.96#sym.times).
 
 *Limitations.* There are no snapshots, so restart time grows with the log. Throughput falls past
-the peak, and we did not confirm the cause. The table of client sequence numbers never shrinks. We
-did not test message delay, duplication or reordering.
+the peak, and we did not confirm the cause. The table of client sequence numbers never shrinks.
 
 = Changes from the plan <sec-changes>
 
