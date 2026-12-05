@@ -10,9 +10,7 @@ reruns/
 __pycache__/
 .vscode/
 plan-report.typ
-# Final report source and our experiment results: kept locally, not submitted
-final-report.typ
-refs.bib
+# Generated: the report's graphs and our experiment results
 figures/
 experiments/*
 !experiments/hosts.conf
