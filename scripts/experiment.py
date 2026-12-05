@@ -492,11 +492,20 @@ def do_run(name, variant, load, final, number, cluster, folder, client_hosts):
 
 
 def git_version():
+    """The commit of REPO, or '' if REPO is not its own git repository (an unzipped copy)."""
     def git(*args):
-        return subprocess.run(['git', '-C', REPO] + list(args), stdout=subprocess.PIPE,
-                              universal_newlines=True).stdout.strip()
+        try:
+            done = subprocess.run(['git', '-C', REPO] + list(args), stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, universal_newlines=True)
+        except OSError:
+            return None
+        return done.stdout.strip() if done.returncode == 0 else None
+    top = git('rev-parse', '--show-toplevel')
+    commit = git('rev-parse', '--short', 'HEAD')
+    if not top or not commit or os.path.realpath(top) != os.path.realpath(REPO):
+        return ''
     dirty = git('status', '--porcelain', '--untracked-files=no')
-    return git('rev-parse', '--short', 'HEAD') + ('-dirty' if dirty else '')
+    return commit + ('-dirty' if dirty else '')
 
 
 def client_counts(text):
